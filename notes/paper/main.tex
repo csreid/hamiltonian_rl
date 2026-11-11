@@ -1,0 +1,537 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=1in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts,bm}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage{xcolor}
+\usepackage{tikz}
+\usepackage[ruled,vlined,linesnumbered]{algorithm2e}
+\usepackage[colorlinks=true,linkcolor=blue!50!black,citecolor=blue!50!black,urlcolor=blue!50!black]{hyperref}
+\usetikzlibrary{arrows.meta, positioning, fit, backgrounds, calc}
+
+% ---- drafting aids -------------------------------------------------------
+% \todo{...} marks anything that needs the author's input or a real number.
+\newcommand{\todo}[1]{{\color{red}\textbf{[TODO: #1]}}}
+
+% ---- notation ------------------------------------------------------------
+\newcommand{\R}{\mathbb{R}}
+\newcommand{\E}{\mathbb{E}}
+\newcommand{\bq}{\bm{q}}
+\newcommand{\bp}{\bm{p}}
+\newcommand{\bz}{\bm{z}}
+\newcommand{\bu}{\bm{u}}
+\newcommand{\bx}{\bm{x}}
+\newcommand{\bB}{\bm{B}}
+\newcommand{\bJ}{\bm{J}}
+\newcommand{\bR}{\bm{R}}
+\newcommand{\bL}{\bm{L}}
+\newcommand{\bI}{\bm{I}}
+\newcommand{\Lrec}{\mathcal{L}_{\mathrm{rec}}}
+\newcommand{\Lnext}{\mathcal{L}_{\mathrm{next}}}
+\newcommand{\Lrev}{\mathcal{L}_{\mathrm{rev}}}
+\newcommand{\Ltr}{\mathcal{L}_{\mathrm{tr}}}
+\newcommand{\Lpix}{\mathcal{L}_{\mathrm{pix}}}
+\newcommand{\Lhcl}{\mathcal{L}_{\mathrm{cl}}}
+\newcommand{\Lhtf}{\mathcal{L}_{\mathrm{tf}}}
+
+\title{Learning Port-Hamiltonian World Models from Pixels\\for Planning and Balance Control}
+\author{Cameron Reid\\\todo{affiliation, email}}
+\date{\todo{date}\quad\textit{Draft --- not for distribution}}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+We study whether a latent dynamics model with built-in physical structure can be learned
+\emph{end to end from raw video and actions alone}, and then used for model-predictive
+control. Our model encodes a short stack of frames into a latent that is split into
+``position'' $\bq$ and ``momentum'' $\bp$ halves, and evolves it with a controlled
+\emph{port-Hamiltonian} system $\dot{\bz} = (\bJ - \bR(\bz))\nabla H(\bz) + \bB\bu$, where
+$H = T(\bp) + V(\bq)$ is a learned separable energy, $\bJ$ is the fixed canonical symplectic
+matrix, and the dissipation $\bR(\bz)\succeq 0$ and input matrix $\bB$ are learned.
+The system is integrated with a Strang-split, symplectic leapfrog scheme.
+Two choices make joint training of encoder and dynamics from pixels work in practice: a
+\emph{pixel-space closed-loop (``dreaming'') loss} on multi-step latent rollouts, which
+cannot be satisfied by shrinking the latent, and a \emph{time-reversal consistency} term
+that forces the encoder to assign even parity to $\bq$ and odd parity to $\bp$ without
+supervision. Trained with a curriculum that ramps up the dynamics loss and lengthens the
+rollout horizon, the model supports sampling-based MPC (MPPI) in latent space and
+balances a damped, torque-limited pendulum at its unstable upright equilibrium from
+pixel observations. \todo{add headline quantitative result once the evaluation in
+Sec.~\ref{sec:experiments} is filled in.}
+\end{abstract}
+
+% =============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Model-based control from images needs a latent state that is (i) predictive over long
+horizons under a chosen action sequence and (ii) cheap enough to roll out for thousands of
+candidate plans per control step. Generic recurrent or stochastic latent models
+\citep{hafner2019planet,hafner2020dreamer,watter2015e2c,karl2017dvbf} meet these requirements but
+carry no physical inductive bias: they may fit the training distribution while extrapolating
+poorly in precisely the regions that matter for control, such as the neighbourhood of an
+unstable equilibrium that is rarely visited by exploratory data.
+
+Structured dynamics models such as Hamiltonian and Lagrangian networks
+\citep{greydanus2019hnn,cranmer2020lnn,zhong2020symoden} fix this by parameterizing the
+\emph{vector field} so that energy-based structure holds by construction. Extending them to
+pixels is hard, because the phase-space coordinates are no longer given: the encoder must
+\emph{discover} a $(\bq,\bp)$ coordinate system in which the learned Hamiltonian is valid
+\citep{toth2020hgn,zhong2020lagimg}. The difficulty is two-fold. First, a single frame
+carries no velocity, so the momentum half of the latent receives almost no signal from
+reconstruction. Second, if encoder and dynamics are trained jointly against a loss in latent
+space, there is a trivial minimizer: scale the latent toward zero so that every prediction
+error vanishes.
+
+\paragraph{Contributions.}
+\begin{itemize}
+  \item A pixel-to-control architecture in which an encoder of two stacked frames outputs a
+        phase-space latent $(\bq,\bp)$ directly (no learned change of coordinates between
+        encoder and dynamics), evolved by a \emph{controlled, dissipative port-Hamiltonian}
+        model with learned $H$, $\bR(\bz)$ and $\bB$ and a symplectic Strang-split integrator.
+  \item An asymmetric decoding scheme that gives $\bq$ and $\bp$ distinct roles: the
+        single-frame decoder sees only $\bq$, so $\bp$ is shaped by next-frame prediction and by
+        the dynamics, together with a time-reversal consistency loss that gives $\bq$ even and
+        $\bp$ odd parity under reversal of the frame order.
+  \item A training recipe---pixel-space closed-loop loss, a linear ramp on the dynamics weight,
+        and a performance-gated rollout-length curriculum---that trains encoder and dynamics
+        \emph{jointly} from scratch, replacing a staged autoencoder-then-dynamics pipeline.
+  \item Closed-loop evidence that the learned model supports latent-space MPPI that balances an
+        inverted pendulum from pixels. \todo{state exact success criterion and rate.}
+\end{itemize}
+
+% =============================================================================
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Structured dynamics.}
+Hamiltonian Neural Networks learn a scalar energy and obtain the vector field through
+automatic differentiation \citep{greydanus2019hnn}; Lagrangian Neural Networks do the same
+with a Lagrangian \citep{cranmer2020lnn}. SymODEN adds control inputs and dissipation, and
+an input matrix $\bB$ in the momentum equations \citep{zhong2020symoden,zhong2020dissipative};
+our dynamics follow this port-Hamiltonian view \citep{vanderschaft2014port}, differing in the
+parameterization of $\bR(\bz)$ (a state-dependent Cholesky factor) and the integrator
+(a Strang splitting that applies the dissipative flow symmetrically around a symplectic
+core \citep{hairer2006geometric}).
+
+\paragraph{Structured models from pixels.}
+Hamiltonian Generative Networks infer a latent phase-space state from image sequences and
+evolve it with a learned Hamiltonian \citep{toth2020hgn}; Zhong and Leonard learn Lagrangian
+dynamics from images with control \citep{zhong2020lagimg}. We build on these but target
+\emph{closed-loop planning}, and we address the encoder--dynamics co-adaptation issue with a
+pixel-space rollout loss and a curriculum rather than a pretrained, frozen encoder.
+
+\paragraph{Latent world models and planning.}
+PlaNet and Dreamer plan or learn behaviors by latent imagination from pixels
+\citep{hafner2019planet,hafner2020dreamer}; Embed-to-Control and Deep Variational Bayes
+Filters impose locally-linear or state-space structure on the latent
+\citep{watter2015e2c,karl2017dvbf}. We use the same sampling-based MPC principle (MPPI,
+\citealp{williams2017mppi}) but over a physically structured latent.
+
+% =============================================================================
+\section{Problem Setting}
+\label{sec:problem}
+
+We consider a controlled, damped, torque-limited pendulum (Gym \texttt{Pendulum-v1}
+\citep{brockman2016gym}) with state $s=(\theta,\dot\theta)$, $\theta=0$ upright, and scalar torque
+$u\in[-2,2]$. The agent never observes $s$; it observes only RGB frames
+$\bx_t\in[0,1]^{3\times 64\times 64}$ and chooses $u_t$. Torque arrows are removed from the
+rendering so the frame depends on the physical configuration only; the action therefore
+enters the model only through the control port $\bB$ and the next-frame decoder.
+
+\paragraph{True dynamics (used for data generation and evaluation only).}
+With $q=\theta$, $p=\dot\theta$, the simulator integrates
+\begin{equation}
+  \dot q = p,\qquad
+  \dot p = \tfrac{3g}{2}\sin q - c\,p + 3u,
+  \label{eq:true-dynamics}
+\end{equation}
+with $g=10$ and linear damping $c=0.1$ (no quadratic drag in our main setting), using the
+same Strang-split leapfrog scheme as the learned model (Sec.~\ref{sec:integrator}) with
+environment step $\Delta t_{\mathrm{env}}=0.1$\,s. The model is \emph{not} told the form of
+(\ref{eq:true-dynamics}), the damping, or the control gain. State labels are collected but are
+used only for diagnostics and (for one of the planning costs, Sec.~\ref{sec:planning}) a
+linear probe---never in the training loss.
+
+\paragraph{Objective.}
+Learn an encoder $\bx_{t-1:t}\mapsto \bz_t$ and a controlled flow $\Phi$ such that decoding the
+latent rollout $\bz_{t+1},\dots$ obtained from $(\bz_t,\bu_{t:})$ reproduces the observed
+frames, then use $\Phi$ for planning toward the upright, at-rest configuration.
+
+% =============================================================================
+\section{Method}
+\label{sec:method}
+
+Figure~\ref{fig:arch} gives an overview. The latent $\bz_t=(\bq_t,\bp_t)\in\R^{16}\times\R^{16}$
+is produced by the encoder, evolved by the port-Hamiltonian flow, and read out to pixels
+through a decoder that sees only $\bq$.
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.5cm and 0.9cm,
+  box/.style={draw, rounded corners=3pt, thick, minimum height=0.9cm, align=center, font=\small},
+  enc/.style={box, fill=blue!8, draw=blue!60!black},
+  dyn/.style={box, fill=violet!8, draw=violet!70!black},
+  dec/.style={box, fill=teal!8, draw=teal!60!black},
+  io/.style={box, fill=black!4},
+  arr/.style={-{Stealth[length=5pt]}, thick},
+  lab/.style={font=\scriptsize, text=black!60}
+]
+\node[io] (x) {frames\\$\bx_{t-1},\bx_t$};
+\node[enc, right=of x] (cnn) {shared CNN\\+ fuse MLP};
+\node[enc, right=of cnn] (z) {$\bz_t=(\bq_t,\bp_t)$};
+\node[dyn, right=1.4cm of z] (flow) {port-Hamiltonian\\leapfrog step $\Phi_\tau$};
+\node[io, above=0.9cm of flow] (u) {action $u_t$};
+\node[dyn, right=1.4cm of flow] (zn) {$\bz_{t+1}=(\bq_{t+1},\bp_{t+1})$};
+\node[dec, below=1.0cm of zn] (dec) {$f_\psi$ + CNN decoder\\(reads $\bq$ only)};
+\node[io, left=1.4cm of dec] (xh) {$\hat\bx_{t+1}$};
+\node[dec, below=0.9cm of z] (nf) {next-frame decoder\\$(\bz_t,u_t)\to\hat\bx_{t+1}$};
+
+\draw[arr] (x) -- (cnn);
+\draw[arr] (cnn) -- (z);
+\draw[arr] (z) -- node[above,lab]{seed} (flow);
+\draw[arr] (u) -- (flow);
+\draw[arr] (flow) -- (zn);
+\draw[arr] (zn) -- (dec);
+\draw[arr] (dec) -- (xh);
+\draw[arr, dashed] (z) -- (nf);
+\draw[arr, dashed] (u.west) -| ([xshift=-0.3cm]nf.north west) -- (nf.north west);
+\draw[arr, dotted, bend right=25] (zn.north east) to node[above,lab]{repeat $T$ steps} (flow.north east);
+\end{tikzpicture}
+\caption{Model overview. The encoder maps two stacked frames to a phase-space latent. During
+training, the latent at a seed frame is rolled forward $T$ steps under the recorded actions
+and each rolled-out $\bq$ is decoded to pixels and compared to the observed frame
+(closed-loop pixel loss). The auxiliary next-frame decoder (dashed) is used for training only
+and is discarded at planning time.}
+\label{fig:arch}
+\end{figure}
+
+\subsection{Encoder: a phase-space latent from two frames}
+A convolutional network $\mathrm{CNN}:\R^{3\times64\times64}\to\R^{32}$ (four conv layers,
+three of them stride 2) embeds each frame. The encoder is deliberately \emph{memoryless}:
+\begin{equation}
+  \bz_t = (\bq_t,\bp_t) = g_\phi\!\big(\mathrm{CNN}(\bx_{t-1}),\,\mathrm{CNN}(\bx_t)\big),
+  \label{eq:encoder}
+\end{equation}
+where $g_\phi$ is a two-layer MLP followed by a linear head to $\R^{32}$, and the first frame
+of a sequence is paired with itself. Two consecutive frames identify position and velocity of a
+second-order system, so no longer history is required, and a memoryless encoder removes
+a recurrent state that would otherwise have to be reconciled with the dynamics' own state.
+We use a \emph{deterministic} encoder (no sampling, no KL term).
+
+The latent is split by index: $\bq_t=\bz_{t,1:16}$, $\bp_t=\bz_{t,17:32}$. We do \emph{not}
+apply a learned change of variables between the encoder output and the phase space
+($\phi=\mathrm{id}$): the encoder alone is responsible for organizing the latent into phase
+space, so every dynamics gradient reaches it undiminished. The latent is deliberately wider
+than the 2-dimensional physical state.
+
+\subsection{Asymmetric decoding}
+\label{sec:decoding}
+A single frame cannot reveal velocity. We exploit this structurally:
+\begin{align}
+  \hat\bx_t &= D\!\big(f_\psi(\bq_t)\big), \label{eq:dec-cur}\\
+  \hat\bx_{t+1}^{\mathrm{nf}} &= D'(\bz_t,u_t), \label{eq:dec-next}
+\end{align}
+where $D$ is a transposed-convolution decoder, $f_\psi$ a six-layer RealNVP-style affine-coupling
+flow \citep{dinh2017realnvp} applied to $\bq$ only, and $D'$ an analogous decoder conditioned on
+the full latent and the action. Because (\ref{eq:dec-cur}) never sees $\bp$, $\bq$ is pressured
+to hold position-like information; $\bp$ obtains signal only from (\ref{eq:dec-next}) and from
+the dynamics. At planning time only $D\circ f_\psi$ is used.
+
+\subsection{Controlled port-Hamiltonian dynamics}
+\label{sec:dynamics}
+In the latent phase space the model evolves
+\begin{equation}
+  \dot{\bz} = \big(\bJ - \bR(\bz)\big)\nabla H(\bz) + \begin{bmatrix}\bm 0\\ \bB\end{bmatrix}u,
+  \qquad
+  \bJ=\begin{bmatrix}\bm 0 & \bI\\ -\bI & \bm 0\end{bmatrix},\quad
+  \bR(\bz)=\begin{bmatrix}\bm 0 & \bm 0\\ \bm 0 & \bR_{pp}(\bz)\end{bmatrix},
+  \label{eq:port-ham}
+\end{equation}
+i.e.\ $\dot\bq=\nabla_{\bp} H$ and $\dot\bp=-\nabla_{\bq} H-\bR_{pp}(\bz)\nabla_{\bp} H+\bB u$.
+\begin{itemize}
+  \item \textbf{Energy.} $H(\bq,\bp)=T(\bp)+V(\bq)$ with $T$ and $V$ separate MLPs
+        ($16\to256\to256\to1$, softplus). Separability is what makes explicit symplectic
+        integration possible (Sec.~\ref{sec:integrator}).
+  \item \textbf{Structure.} $\bJ$ is the fixed canonical matrix. A learned constant $\bJ$ buys
+        nothing here: a linear change of $\bp$ can always restore the canonical form while
+        keeping $H$ separable, and that change is absorbed by the first layer of $T$.
+  \item \textbf{Dissipation.} $\bR_{pp}(\bz)=\bL(\bz)\bL(\bz)^{\top}\succeq0$ where $\bL(\bz)$ is
+        lower triangular with softplus-positive diagonal, produced by a small MLP
+        ($32\to64\to136$, $\tanh$) whose last layer is zero-initialized. Positive semidefiniteness
+        holds by construction, so the learned system cannot gain energy through $\bR$, and the
+        state dependence lets the model represent non-constant damping.
+  \item \textbf{Input.} $\bB\in\R^{16\times1}$ is a free parameter.
+\end{itemize}
+
+\subsection{Integrator}
+\label{sec:integrator}
+One model step of size $\tau$ is the Strang composition
+$\Phi_\tau = \mathcal{D}_{\tau/2}\circ\mathcal{K}_\tau\circ\mathcal{D}_{\tau/2}$, where
+$\mathcal{K}_\tau$ is the symplectic kick--drift--kick (St\"ormer--Verlet) step with the
+control force folded into both half-kicks (an exact zero-order hold),
+\begin{align}
+  \bp &\leftarrow \bp - \tfrac{\tau}{2}\nabla V(\bq) + \tfrac{\tau}{2}\bB u,\nonumber\\
+  \bq &\leftarrow \bq + \tau\,\nabla T(\bp),\nonumber\\
+  \bp &\leftarrow \bp - \tfrac{\tau}{2}\nabla V(\bq) + \tfrac{\tau}{2}\bB u,
+  \label{eq:kdk}
+\end{align}
+and $\mathcal{D}_{s}$ advances the dissipative flow $\dot\bp=-\bR_{pp}\nabla T(\bp)$ by $s$
+(for our MLP kinetic energy, one explicit step $\bp\leftarrow\bp-s\,\bR_{pp}(\bz)\nabla T(\bp)$ with
+$\bR_{pp}$ frozen at the substep's entry state). Because $\bR=\bm0$ makes $\mathcal{D}$ the
+identity, the scheme reduces to pure symplectic leapfrog for conservative systems, and it is
+second-order accurate. All gradients $\nabla V$, $\nabla T$ are obtained by autograd, and
+training differentiates through them (double backpropagation). We use $\tau=0.05$ per
+transition, i.e.\ half the environment step; since $H$, $\bR$, $\bB$ are learned this is
+absorbed as a fixed time rescaling of the latent flow. \todo{confirm this is intended, or
+re-run with $\tau=\Delta t_{\mathrm{env}}$.}
+
+\subsection{Losses}
+\label{sec:losses}
+Let a training window contain frames $\bx_{0:N}$ ($N=20$) and actions $u_{0:N-1}$, encoded by
+(\ref{eq:encoder}) into $\bz_{0:N}$.
+
+\paragraph{Reconstruction.}
+\begin{align}
+  \Lrec &= \tfrac{1}{N+1}\textstyle\sum_{t=0}^{N}\big\|\bx_t - D(f_\psi(\bq_t))\big\|^2,\\
+  \Lnext &= \tfrac1N\textstyle\sum_{t=0}^{N-1}\big\|\bx_{t+1}-D'(\bz_t,u_t)\big\|^2,
+\end{align}
+(pixel-mean squared error). $\Lnext$ is the only direct supervision of $\bp$ that does not
+route through the dynamics.
+
+\paragraph{Time-reversal consistency.}
+Let $\tilde\bz_t=(\tilde\bq_t,\tilde\bp_t)$ denote the encoding of frame $t$ when the sequence is
+fed in \emph{reverse} order, so that the encoder pairs $\bx_{t+1}$ (rather than $\bx_{t-1}$) with
+$\bx_t$. Reversing time leaves positions unchanged and flips velocities, so we require
+\begin{equation}
+  \Ltr = \tfrac{1}{N+1}\textstyle\sum_t\Big(\|\tilde\bq_t-\mathrm{sg}[\bq_t]\|^2 +
+  \|\tilde\bp_t + \mathrm{sg}[\bp_t]\|^2\Big),
+  \label{eq:tr}
+\end{equation}
+with stop-gradient $\mathrm{sg}[\cdot]$ on the forward encoding. This is a constraint on the
+\emph{encoder's parity}, not on the (dissipative) dynamics: it makes $\bq$ even and $\bp$ odd under
+reversal of the frame order, the transformation law of a position and a momentum, without
+labelling either. The reversed sequence is also reconstructed,
+$\Lrev=\tfrac{1}{N+1}\sum_t\|\bx_t-D(f_\psi(\tilde\bq_t))\|^2$, as data augmentation.
+
+\paragraph{Closed-loop pixel loss (``dreaming'').}
+Pick a seed index $k$ ($k=2$) and set $\hat\bz_k=\bz_k$. For $j=1,\dots,T$ roll the model forward
+with the recorded actions,
+$\hat\bz_{k+j}=\Phi_\tau(\hat\bz_{k+j-1},u_{k+j-1})$, and compare decoded positions to the
+\emph{real} future frames,
+\begin{equation}
+  \Lpix=\frac1T\sum_{j=1}^{T}\Big\|\bx_{k+j}-D\big(f_\psi(\hat\bq_{k+j})\big)\Big\|^2 .
+  \label{eq:pix-cl}
+\end{equation}
+Gradients flow through the entire rollout into the dynamics, the decoder \emph{and} the encoder
+that produced the seed. The target is fixed observed data. This matters: the natural
+latent-space analogue, $\|\hat\bz_{k+j}-\bz_{k+j}\|^2$ (teacher-forced $\Lhtf$ over one step or
+closed-loop $\Lhcl$ over $T$), is minimized for free by shrinking the encoder's output scale if
+the target $\bz_{k+j}$ also receives gradient, since both sides shrink together. Stopping the
+gradient on the target removes that loophole, and a pixel target removes it structurally: an
+externally given frame cannot be rescaled. In our main configuration the weights on $\Lhtf$ and
+$\Lhcl$ are $0$ (they are logged as diagnostics), so $\Lpix$ alone supplies the dynamics signal.
+\todo{say whether $\Lhtf$/$\Lhcl$ were found to be unnecessary or harmful, if there is an ablation.}
+
+\paragraph{Total loss and curricula.}
+\begin{equation}
+  \mathcal{L}(e) = \Lrec+\Lnext+\Lrev+\lambda_{\mathrm{tr}}\Ltr + w(e)\,\Lpix,
+  \qquad
+  w(e)=w_0+(w_1-w_0)\min\!\big(1,\tfrac{e}{E_w}\big),
+  \label{eq:total}
+\end{equation}
+with $\lambda_{\mathrm{tr}}=1$, $w_0=0.1$, $w_1=1$, $E_w=1000$ epochs. Early training is therefore
+dominated by representation learning and the dynamics' pull on the encoder grows gradually.
+The rollout length is curricular: $T$ starts at $5$ and increases by one whenever an
+exponential moving average ($\alpha=0.99$) of the epoch-mean $\Lpix$ falls below
+$\varepsilon=0.005$, up to $T_{\max}=18$ (the full window after the seed context).
+Gating on achieved performance, rather than a fixed schedule, is intended to avoid asking the
+model to roll out for $18$ steps before a useful short-horizon model exists, when late steps
+would be phase-drifted and could dominate the gradient. \todo{ablate fixed vs.\ gated schedule.}
+
+\subsection{Planning with the learned model}
+\label{sec:planning}
+We plan with MPPI \citep{williams2017mppi} in the latent. At each control step: (1) the last
+two real frames are encoded to $(\bq,\bp)$ (the latent is therefore \emph{re-grounded in
+observations} at every step, so model error cannot accumulate across control steps); (2)
+$K$ perturbed action sequences of horizon $H$ are rolled through $\Phi_\tau$; (3) each rollout is
+scored by a cost, and the action sequence is updated by the softmax-weighted average of the
+candidates; (4) the first action is applied to the real environment and the mean is shifted
+(warm-start). Candidate cost is the pendulum's standard swing-up cost
+$\theta^2+0.1\dot\theta^2+\lambda_u u^2$ evaluated on a state estimate $(\hat\theta,\hat{\dot\theta})$
+read off the imagined latent. We support three estimators:
+\begin{itemize}
+  \item \textbf{Probe:} a linear map from the decoded-latent $\bz$ to
+        $(\cos\theta,\sin\theta,\dot\theta)$, fit by least squares on held-out episodes
+        (this uses state labels at probe-fitting time only);
+  \item \textbf{Pixel:} mean squared error between the decoded frame and a rendered frame of the
+        upright, at-rest pendulum;
+  \item \textbf{CV:} a label-free estimator that decodes the frame, computes a red-weighted
+        centroid direction of the rod to get $\hat\theta$, and finite-differences it along the
+        imagined rollout for $\hat{\dot\theta}$.
+\end{itemize}
+\todo{state which cost produced the balancing result, plus $K$, $H$, iterations, noise and
+temperature (currently interactive UI parameters in \texttt{pendulum\_planner.py}).}
+
+% =============================================================================
+\section{Experimental Setup}
+\label{sec:experiments}
+
+\paragraph{Data.}
+Training data are $700$ short rollouts of $40$ steps each (all frames $64\times64$ RGB, no
+state labels used in training): $500$ rollouts under a uniformly random torque policy from
+initial states on a covering grid over $\theta\in[-\pi,\pi]$, $\dot\theta\in[-8,8]$ (so high-energy
+regions are visited), and $200$ rollouts seeded near the upright equilibrium
+($\theta_0\sim\mathcal{U}(-0.6,0.6)$, $\dot\theta_0\sim\mathcal{U}(-1.5,1.5)$) and driven by
+receding-horizon MPPI on the true dynamics plus $\mathcal{N}(0,0.5^2)$ dithering torque. The
+second group is needed because random torques almost never reach the unstable equilibrium; the
+dithering keeps the action from being a deterministic function of state, which would make
+$\bB$ unidentifiable from a balancing policy. Training windows ($N=20$ steps) are re-drawn from
+random rollouts and offsets every epoch.
+
+\paragraph{Training.}
+Adam with learning rate $10^{-4}$ for all parameters (including $\bR,\bB$), batch size 32, 200
+windows per epoch, gradient-norm clipping at 1, up to $50{,}000$ epochs. \todo{report the epoch at
+which the evaluated checkpoint was taken.} All hyperparameters are listed in
+Appendix~\ref{app:hparams}.
+
+\paragraph{Evaluation protocol.}
+\todo{Define success: e.g.\ fraction of $N_{\text{trial}}$ episodes from random initial states in which
+$|\theta|<\theta_{\mathrm{tol}}$ for the last $n$ steps of an $L$-step episode. State whether
+initial states include the full swing-up regime or only near-upright.}
+
+\paragraph{Comparisons.}
+\todo{Decide which baselines to include and fill in. Candidates already implemented in this
+repository: (a) dynamics-free autoencoder baseline planned through its own next-frame decoder
+(\path{experiments/pendulum_autoencoder_baseline.py}); (b) the same port-Hamiltonian dynamics on
+ground-truth state (an upper bound, \path{experiments/pendulum_statebased_offline.py}); (c) the staged
+phase-1$\to$2$\to$3 pipeline versus the joint recipe; (d) ablations of $\Ltr$, the pixel
+closed-loop loss, the curricula, the dissipation term ($\bR=0$) and $\phi$ learned vs identity.}
+
+% =============================================================================
+\section{Results}
+\label{sec:results}
+
+\todo{No numbers have been extracted from the training logs or planning runs for this draft; all
+tables and figures below are placeholders. Suggested content:}
+
+\begin{enumerate}
+  \item \textbf{Control.} Balancing success rate and mean cost for the learned model versus the
+        baselines (Table~\ref{tab:control}); example closed-loop trajectories
+        $\theta(t)$, $u(t)$ with the imagined plan overlaid.
+  \item \textbf{Open-loop prediction.} Pixel MSE of decoded rollouts versus horizon on held-out
+        random, spin and energy-pumping episodes (the validation sets logged during training).
+  \item \textbf{Structure of the latent.} Linear-probe $R^2$ of $(\cos\theta,\sin\theta,\dot\theta)$
+        from $\bq$ and $\bp$ separately; learned energy $H$ against the true pendulum energy;
+        learned $\bR_{pp}$ versus the true damping; learned $\bB$ direction.
+  \item \textbf{Effect of each ingredient} (ablations above).
+\end{enumerate}
+
+\begin{table}[h]
+\centering
+\caption{Balancing from pixels. \todo{fill in.}}
+\label{tab:control}
+\begin{tabular}{lccc}
+\toprule
+Method & Success rate & Mean $|\theta|$ (last $n$ steps) & Mean $|u|$\\
+\midrule
+Port-Hamiltonian (ours, joint) & \todo{} & \todo{} & \todo{}\\
+Autoencoder, no dynamics        & \todo{} & \todo{} & \todo{}\\
+Staged training                 & \todo{} & \todo{} & \todo{}\\
+Ground-truth-state MPPI         & \todo{} & \todo{} & \todo{}\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+% =============================================================================
+\section{Discussion and Limitations}
+\label{sec:discussion}
+
+\begin{itemize}
+  \item \textbf{One system.} All experiments use a single-degree-of-freedom pendulum. The
+        architecture is not specific to it, but whether the recipe scales to multi-body systems
+        is untested here. \todo{mention point-mass experiments if included.}
+  \item \textbf{Interpretability is not enforced.} We make no claim that $(\bq,\bp)$ equal
+        $(\theta,\dot\theta)$ up to a known map; the latent is $16+16$ dimensional for a
+        $2$-dimensional state, and identifiability of the learned Hamiltonian is only up to
+        canonical transformations and the model's time rescaling.
+  \item \textbf{Privileged information in the planner.} The probe cost uses state labels to fit
+        a linear map; the pixel and CV costs do not, but they have their own failure modes
+        (a flat pixel cost far from upright; centroid readout of blurry decodes).
+  \item \textbf{Dissipation.} The explicit dissipation substep is only first-order accurate in
+        the MLP-kinetic case and is not exactly reversible; a quadratic kinetic energy would
+        allow an exact matrix-exponential substep.
+  \item \textbf{Compute.} Training backpropagates through $T\le18$ steps of an
+        autograd-differentiated vector field (second-order derivatives); the event-file timestamps
+        of the evaluated run span roughly two days. \todo{give exact wall-clock, epochs completed and hardware.}
+\end{itemize}
+
+\section{Conclusion}
+We showed a recipe for learning a controlled, dissipative port-Hamiltonian latent model jointly
+with its pixel encoder, and used it for latent-space MPC of an inverted pendulum. The
+ingredients that we found necessary were a pixel-space rollout loss (to prevent latent shrinkage),
+an asymmetric decoder with a time-reversal parity constraint (to give $\bq$ and $\bp$ distinct
+roles), and a pair of curricula. \todo{revise once ablations are in.}
+
+% =============================================================================
+\bibliographystyle{plainnat}
+\bibliography{refs}
+
+% =============================================================================
+\appendix
+\section{Hyperparameters}
+\label{app:hparams}
+
+Values are those logged for the evaluated joint run (TensorBoard \texttt{hparams/text\_summary},
+run \texttt{Oct06\_20-16-30\_pendulum\_offline\_joint}). Parameters that exist in the code but
+whose weight is zero in this run are listed for completeness.
+
+\begin{table}[h]
+\centering
+\small
+\begin{tabular}{lll}
+\toprule
+\textbf{Group} & \textbf{Parameter} & \textbf{Value}\\
+\midrule
+Data & rollouts (random + MPPI-upright) & $500+200$, 40 steps each\\
+     & env.\ samples (random) & 20{,}000\\
+     & window length $N$ / windows per epoch & 20 / 200\\
+     & image size & $64\times64$ RGB\\
+     & env.\ step $\Delta t_{\mathrm{env}}$ & 0.1\\
+     & linear damping $c$ / quadratic drag & 0.1 / 0\\
+     & MPPI-upright: $\theta_0$, $\dot\theta_0$ ranges, dither std & $0.6$, $1.5$, $0.5$\\
+\midrule
+Model & encoder & frame-stack (2 frames), deterministic\\
+      & per-frame CNN feature dim & 32\\
+      & latent dim ($\bq$ + $\bp$) & $16+16$\\
+      & decoder seed channels & 8\\
+      & $\phi$ (latent $\to$ phase space) & identity\\
+      & $H$ & separable $T(\bp)+V(\bq)$, learned MLPs\\
+      & $\bR_{pp}$ & learned, state-dependent, PSD\\
+      & $\bB$ & learned\\
+      & $\bJ$ & fixed canonical\\
+      & integrator / $\tau$ & Strang-split leapfrog / 0.05\\
+\midrule
+Loss & $\lambda_{\mathrm{tr}}$ (time reversal) & 1.0\\
+     & pixel closed-loop weight & 1.0 (MSE, $\gamma=1$, decode every step)\\
+     & $\Lhtf$, $\Lhcl$ weights & 0, 0\\
+     & KL / free bits / log-det / MI / energy-balance & 0 / 0 / 0 / 0 / 0\\
+     & dynamics weight ramp $w_0\to w_1$ over $E_w$ & $0.1\to1.0$ over 1000 epochs\\
+\midrule
+Curriculum & seed context $k+1$ & 3\\
+           & $T$ start / max & 5 / 18\\
+           & advance threshold on EMA $\Lpix$ ($\alpha=0.99$) & 0.005\\
+\midrule
+Optim. & optimizer & Adam\\
+       & lr (all) / structural lr ($\bR,\bB$) & $10^{-4}$ / $10^{-4}$\\
+       & batch size / grad clip & 32 / 1.0\\
+       & epochs (budget) & 50{,}000\\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\end{document}

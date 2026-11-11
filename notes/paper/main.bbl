@@ -1,0 +1,108 @@
+\begin{thebibliography}{15}
+\providecommand{\natexlab}[1]{#1}
+\providecommand{\url}[1]{\texttt{#1}}
+\expandafter\ifx\csname urlstyle\endcsname\relax
+  \providecommand{\doi}[1]{doi: #1}\else
+  \providecommand{\doi}{doi: \begingroup \urlstyle{rm}\Url}\fi
+
+\bibitem[Brockman et~al.(2016)Brockman, Cheung, Pettersson, Schneider,
+  Schulman, Tang, and Zaremba]{brockman2016gym}
+Greg Brockman, Vicki Cheung, Ludwig Pettersson, Jonas Schneider, John Schulman,
+  Jie Tang, and Wojciech Zaremba.
+\newblock {OpenAI} gym.
+\newblock \emph{arXiv preprint arXiv:1606.01540}, 2016.
+
+\bibitem[Cranmer et~al.(2020)Cranmer, Greydanus, Hoyer, Battaglia, Spergel, and
+  Ho]{cranmer2020lnn}
+Miles Cranmer, Sam Greydanus, Stephan Hoyer, Peter Battaglia, David Spergel,
+  and Shirley Ho.
+\newblock Lagrangian neural networks.
+\newblock In \emph{ICLR 2020 Workshop on Integration of Deep Neural Models and
+  Differential Equations}, 2020.
+
+\bibitem[Dinh et~al.(2017)Dinh, Sohl-Dickstein, and Bengio]{dinh2017realnvp}
+Laurent Dinh, Jascha Sohl-Dickstein, and Samy Bengio.
+\newblock Density estimation using {R}eal {NVP}.
+\newblock In \emph{International Conference on Learning Representations}, 2017.
+
+\bibitem[Greydanus et~al.(2019)Greydanus, Dzamba, and
+  Yosinski]{greydanus2019hnn}
+Samuel Greydanus, Misko Dzamba, and Jason Yosinski.
+\newblock Hamiltonian neural networks.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2019.
+
+\bibitem[Hafner et~al.(2019)Hafner, Lillicrap, Fischer, Villegas, Ha, Lee, and
+  Davidson]{hafner2019planet}
+Danijar Hafner, Timothy Lillicrap, Ian Fischer, Ruben Villegas, David Ha,
+  Honglak Lee, and James Davidson.
+\newblock Learning latent dynamics for planning from pixels.
+\newblock In \emph{International Conference on Machine Learning}, 2019.
+
+\bibitem[Hafner et~al.(2020)Hafner, Lillicrap, Ba, and
+  Norouzi]{hafner2020dreamer}
+Danijar Hafner, Timothy Lillicrap, Jimmy Ba, and Mohammad Norouzi.
+\newblock Dream to control: Learning behaviors by latent imagination.
+\newblock In \emph{International Conference on Learning Representations}, 2020.
+
+\bibitem[Hairer et~al.(2006)Hairer, Lubich, and Wanner]{hairer2006geometric}
+Ernst Hairer, Christian Lubich, and Gerhard Wanner.
+\newblock \emph{Geometric Numerical Integration}.
+\newblock Springer, 2 edition, 2006.
+
+\bibitem[Karl et~al.(2017)Karl, Soelch, Bayer, and van~der Smagt]{karl2017dvbf}
+Maximilian Karl, Maximilian Soelch, Justin Bayer, and Patrick van~der Smagt.
+\newblock Deep variational {B}ayes filters: Unsupervised learning of state
+  space models from raw data.
+\newblock In \emph{International Conference on Learning Representations}, 2017.
+
+\bibitem[Toth et~al.(2020)Toth, Rezende, Jaegle, Racani{\`e}re, Botev, and
+  Higgins]{toth2020hgn}
+Peter Toth, Danilo~J. Rezende, Andrew Jaegle, S{\'e}bastien Racani{\`e}re,
+  Aleksandar Botev, and Irina Higgins.
+\newblock Hamiltonian generative networks.
+\newblock In \emph{International Conference on Learning Representations}, 2020.
+
+\bibitem[van~der Schaft and Jeltsema(2014)]{vanderschaft2014port}
+Arjan van~der Schaft and Dimitri Jeltsema.
+\newblock Port-{H}amiltonian systems theory: An introductory overview.
+\newblock \emph{Foundations and Trends in Systems and Control}, 1\penalty0
+  (2-3):\penalty0 173--378, 2014.
+
+\bibitem[Watter et~al.(2015)Watter, Springenberg, Boedecker, and
+  Riedmiller]{watter2015e2c}
+Manuel Watter, Jost~Tobias Springenberg, Joschka Boedecker, and Martin
+  Riedmiller.
+\newblock Embed to control: A locally linear latent dynamics model for control
+  from raw images.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2015.
+
+\bibitem[Williams et~al.(2017)Williams, Wagener, Goldfain, Drews, Rehg, Boots,
+  and Theodorou]{williams2017mppi}
+Grady Williams, Nolan Wagener, Brian Goldfain, Paul Drews, James~M. Rehg, Byron
+  Boots, and Evangelos~A. Theodorou.
+\newblock Information theoretic {MPC} for model-based reinforcement learning.
+\newblock In \emph{IEEE International Conference on Robotics and Automation},
+  2017.
+
+\bibitem[Zhong and Leonard(2020)]{zhong2020lagimg}
+Yaofeng~Desmond Zhong and Naomi Leonard.
+\newblock Unsupervised learning of {L}agrangian dynamics from images for
+  prediction and control.
+\newblock In \emph{Advances in Neural Information Processing Systems}, 2020.
+
+\bibitem[Zhong et~al.(2020{\natexlab{a}})Zhong, Dey, and
+  Chakraborty]{zhong2020dissipative}
+Yaofeng~Desmond Zhong, Biswadip Dey, and Amit Chakraborty.
+\newblock Dissipative {SymODEN}: Encoding {H}amiltonian dynamics with
+  dissipation and control into deep learning.
+\newblock In \emph{ICLR 2020 Workshop on Integration of Deep Neural Models and
+  Differential Equations}, 2020{\natexlab{a}}.
+
+\bibitem[Zhong et~al.(2020{\natexlab{b}})Zhong, Dey, and
+  Chakraborty]{zhong2020symoden}
+Yaofeng~Desmond Zhong, Biswadip Dey, and Amit Chakraborty.
+\newblock Symplectic {ODE-Net}: Learning {H}amiltonian dynamics with control.
+\newblock In \emph{International Conference on Learning Representations},
+  2020{\natexlab{b}}.
+
+\end{thebibliography}

@@ -361,20 +361,6 @@ def collect_seeded_random_rollouts(
 # ── State-only data collection (no pixel rendering) ──────────────────────────
 
 
-def _state_step(
-    x: float, y: float, vx: float, vy: float, ux: float, uy: float, damping: float, drag: float
-) -> tuple[float, float, float, float]:
-    """Scalar convenience wrapper around ``analytic_point_mass_step``."""
-    q_next, p_next = analytic_point_mass_step(
-        torch.tensor([[x, y]], dtype=torch.float64),
-        torch.tensor([[vx, vy]], dtype=torch.float64),
-        torch.tensor([[ux, uy]], dtype=torch.float64),
-        damping=damping,
-        drag=drag,
-    )
-    return q_next[0, 0].item(), q_next[0, 1].item(), p_next[0, 0].item(), p_next[0, 1].item()
-
-
 def collect_state_data(
     n_episodes: int,
     max_steps: int = 200,
@@ -389,26 +375,20 @@ def collect_state_data(
         states  : (T+1, 4) float32 — (x, y, vx, vy)
         actions : (T, 2)  float32
     """
-    episodes = []
     seeds = _random_seeds(n_episodes, max_speed=max_speed)
-
-    for i in tqdm(range(n_episodes), desc="Collecting state data", dynamic_ncols=True):
-        x, y, vx, vy = (float(v) for v in seeds[i])
-        states = [np.array([x, y, vx, vy], dtype=np.float32)]
-        actions = []
-
-        for _ in range(max_steps):
-            ux, uy = np.random.uniform(-u_max, u_max, size=2)
-            x, y, vx, vy = _state_step(x, y, vx, vy, ux, uy, damping, drag)
-            actions.append(np.array([ux, uy], dtype=np.float32))
-            states.append(np.array([x, y, vx, vy], dtype=np.float32))
-
-        episodes.append(
-            (
-                torch.from_numpy(np.stack(states)),  # (T+1, 4)
-                torch.from_numpy(np.stack(actions)),  # (T, 2)
-            )
-        )
+    q = torch.as_tensor(seeds[:, :2].copy(), dtype=torch.float64)  # (N, 2)
+    p = torch.as_tensor(seeds[:, 2:].copy(), dtype=torch.float64)  # (N, 2)
+    states = [torch.cat([q, p], dim=-1)]
+    actions = []
+    # Random actions are state-independent: draw them all up front, then the
+    # only sequential part is the physics, stepped for every episode at once.
+    U = torch.empty(n_episodes, max_steps, 2, dtype=torch.float64).uniform_(-u_max, u_max)
+    for t in range(max_steps):
+        q, p = analytic_point_mass_step(q, p, U[:, t], damping=damping, drag=drag, u_max=u_max)
+        states.append(torch.cat([q, p], dim=-1))
+    S = torch.stack(states, dim=1).float()  # (N, T+1, 4)
+    A = U.float()                           # (N, T, 2)
+    episodes = [(S[i].clone(), A[i].clone()) for i in range(n_episodes)]
 
     print(f"  Collected {n_episodes} episodes ({max_steps} steps each).")
     return episodes

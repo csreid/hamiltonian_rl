@@ -14,3 +14,4 @@ wheels/
 models/
 runs/
 *.pt
+results

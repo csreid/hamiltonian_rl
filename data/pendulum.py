@@ -958,6 +958,49 @@ def _state_step(theta: float, theta_dot: float, action: float, damping: float, d
     return new_theta.item(), new_theta_dot.item()
 
 
+def _energy_pumping_action_batch(
+    theta: torch.Tensor, theta_dot: torch.Tensor, k: float = 1.0
+) -> torch.Tensor:
+    """Batched ``_energy_pumping_action`` over (N,) tensors."""
+    H = 0.5 * theta_dot**2 + _G * (1.0 + torch.cos(theta))
+    return (k * (H - _H_STAR) * theta_dot * torch.cos(theta)).clamp(-2.0, 2.0)
+
+
+def _pd_action_batch(
+    theta: torch.Tensor, theta_dot: torch.Tensor, kp: torch.Tensor, kd: torch.Tensor
+) -> torch.Tensor:
+    """Batched ``_pd_action`` (per-episode gains kp, kd)."""
+    return (-(kp * theta + kd * theta_dot)).clamp(-2.0, 2.0)
+
+
+def _rollout_batch(
+    seeds: np.ndarray,
+    max_steps: int,
+    policy,
+    damping: float,
+    drag: float,
+) -> list[tuple[torch.Tensor, torch.Tensor]]:
+    """Step all episodes in lock-step: one ``analytic_pendulum_step`` per timestep.
+
+    ``policy(theta, theta_dot) -> (N,)`` actions. Returns per-episode
+    (states (T+1, 2) float32, actions (T,) float32), same as the old
+    one-episode-at-a-time collectors.
+    """
+    theta = torch.as_tensor(seeds[:, 0].copy(), dtype=torch.float64)
+    theta_dot = torch.as_tensor(seeds[:, 1].copy(), dtype=torch.float64)
+    states = [torch.stack([theta, theta_dot], dim=-1)]
+    actions = []
+    for _ in range(max_steps):
+        u = policy(theta, theta_dot)
+        # Record the commanded action; the physics clamps to the same range.
+        actions.append(u)
+        theta, theta_dot = analytic_pendulum_step(theta, theta_dot, u, damping=damping, drag=drag)
+        states.append(torch.stack([theta, theta_dot], dim=-1))
+    S = torch.stack(states, dim=1).float()   # (N, T+1, 2)
+    A = torch.stack(actions, dim=1).float()  # (N, T)
+    return [(S[i].clone(), A[i].clone()) for i in range(S.shape[0])]
+
+
 def _collect_state_only_episodes(
     n_episodes: int,
     epsilon: float,
@@ -967,41 +1010,27 @@ def _collect_state_only_episodes(
     damping: float = 0.0,
     drag: float = _DRAG_COEFF,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    """Collect (states, actions) without rendering frames.
+    """Collect (states, actions) without rendering frames, vectorized over episodes.
 
     Returns a list of (states, actions) tuples:
         states  : (T+1, 2) float32 — (theta, theta_dot)
         actions : (T,)  float32
     """
-    episodes = []
     seeds = _grid_seeds(n_episodes)
+    kp = torch.as_tensor(np.random.uniform(2.0, 15.0, n_episodes), dtype=torch.float64)
+    kd = torch.as_tensor(np.random.uniform(0.5, 5.0, n_episodes), dtype=torch.float64)
 
-    for i in tqdm(range(n_episodes), desc=desc, dynamic_ncols=True):
-        kp = random.uniform(2.0, 15.0)
-        kd = random.uniform(0.5, 5.0)
+    def policy(theta, theta_dot):
+        controlled = torch.where(
+            theta.abs() < _UPRIGHT_THRESHOLD,
+            _pd_action_batch(theta, theta_dot, kp, kd),
+            _energy_pumping_action_batch(theta, theta_dot, energy_k),
+        )
+        explore = torch.rand(n_episodes, dtype=torch.float64) < epsilon
+        rand_u = torch.empty(n_episodes, dtype=torch.float64).uniform_(-2.0, 2.0)
+        return torch.where(explore, rand_u, controlled)
 
-        theta, theta_dot = (float(x) for x in seeds[i])
-        states = [np.array([theta, theta_dot], dtype=np.float32)]
-        actions = []
-
-        for _ in range(max_steps):
-            if random.random() < epsilon:
-                action = float(np.random.uniform(-2.0, 2.0))
-            elif abs(theta) < _UPRIGHT_THRESHOLD:
-                action = _pd_action(theta, theta_dot, kp, kd)
-            else:
-                action = _energy_pumping_action(theta, theta_dot, energy_k)
-
-            theta, theta_dot = _state_step(theta, theta_dot, action, damping, drag)
-            actions.append(action)
-            states.append(np.array([theta, theta_dot], dtype=np.float32))
-
-        episodes.append((
-            torch.from_numpy(np.stack(states)),          # (T+1, 3)
-            torch.tensor(actions, dtype=torch.float32),  # (T,)
-        ))
-
-    return episodes
+    return _rollout_batch(seeds, max_steps, policy, damping, drag)
 
 
 def collect_state_data(
@@ -1067,26 +1096,14 @@ def _collect_state_spin_episodes(
     damping: float = 0.0,
     drag: float = _DRAG_COEFF,
 ) -> list[tuple[torch.Tensor, torch.Tensor]]:
-    episodes = []
     seeds = _grid_seeds(n_episodes)
 
-    for i in tqdm(range(n_episodes), desc="Val trajectories (spin)", dynamic_ncols=True):
-        theta, theta_dot = (float(x) for x in seeds[i])
-        states = [np.array([theta, theta_dot], dtype=np.float32)]
-        actions = []
+    def policy(theta, theta_dot):
+        # Max torque along the current spin; random sign at exactly zero velocity.
+        coin = torch.where(torch.rand_like(theta_dot) < 0.5, -2.0, 2.0)
+        return torch.where(theta_dot == 0.0, coin, 2.0 * torch.sign(theta_dot))
 
-        for _ in range(max_steps):
-            action = _spin_action(theta_dot)
-            theta, theta_dot = _state_step(theta, theta_dot, action, damping, drag)
-            actions.append(action)
-            states.append(np.array([theta, theta_dot], dtype=np.float32))
-
-        episodes.append((
-            torch.from_numpy(np.stack(states)),
-            torch.tensor(actions, dtype=torch.float32),
-        ))
-
-    return episodes
+    return _rollout_batch(seeds, max_steps, policy, damping, drag)
 
 
 def collect_state_spin_trajectories(
