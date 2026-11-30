@@ -4495,6 +4495,10 @@ def phase3_cmd(**kwargs):
                    "in half, and the encoder alone has to organize h into phase space — "
                    "every dynamics-loss gradient reaches it undiminished, with none "
                    "absorbed by phi's own weights.")
+@click.option("--quadratic-t/--no-quadratic-t", default=True, show_default=True,
+              help="Kinetic energy as a PSD quadratic form T(p) = ½ pᵀM⁻¹p with learned "
+                   "constant mass (convex, T(0)=0, even in p) instead of a free MLP; "
+                   "requires separable H")
 # training
 @click.option("--epochs", type=int, default=3000, show_default=True)
 @click.option("--batch-size", type=int, default=8, show_default=True)
@@ -4690,6 +4694,7 @@ def joint_cmd(**kwargs):
         damping=kwargs["damping"],
         drag=kwargs["drag"],
         integrator=kwargs["integrator"],
+        quadratic_t=kwargs["quadratic_t"],
         state_dep_r=kwargs["state_dep_r"],
         phi_source=kwargs["phi_source"],
     ).to(device)
