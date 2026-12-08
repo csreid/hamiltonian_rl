@@ -6,8 +6,11 @@ renderer and the ground truth used for metrics; see ``data/envs.py``.
 
   Stage 1 (kinematic). A single-frame encoder is trained with Gaussian
   InfoNCE on a product of lines and circles: one unnormalised output per flat
-  position coordinate, and one 2-vector per angle, projected onto a circle of
-  radius ``--circle-radius``. q̂_t reads the flat outputs directly and each
+  position coordinate, and one 2-vector per angle, projected onto a circle
+  whose radius is learned with the encoder (or fixed by ``--circle-radius``).
+  The radius is the angle part's scale: like the flat part's free scale, it
+  has to match how far apart positive pairs are, or the true chart stops being
+  the loss optimum. q̂_t reads the flat outputs directly and each
   angle as atan2 of its 2-vector. Angles are unwrapped along each rollout and
   p̂ is a finite difference of q̂, so velocity is never learned.
 
@@ -131,7 +134,7 @@ class ChartLayout:
         self.circ = [i for i, c in enumerate(periodic) if c]
         self.width = len(self.flat) + 2 * len(self.circ)
 
-    def embedding(self, z: torch.Tensor, radius: float) -> torch.Tensor:
+    def embedding(self, z: torch.Tensor, radius: float | torch.Tensor) -> torch.Tensor:
         """Point in R^n_flat × (radius·S¹)^n_circ that InfoNCE compares."""
         nf = len(self.flat)
         if not self.circ:
@@ -166,10 +169,15 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     d = env.q_dim
     enc = FrameEncoder(3, layout.width, img_size=kw["img_size"]).to(dev)
     opt = torch.optim.AdamW(enc.parameters(), lr=kw["enc_lr"])
-    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, kw["enc_epochs"] * kw["enc_steps_per_epoch"])
     Q = torch.stack([s[:, :d] for s, _ in train_episodes])  # (N, T+1, d)
-    bs, k, radius = kw["enc_batch_size"], kw["temporal_k"], kw["circle_radius"]
+    bs, k = kw["enc_batch_size"], kw["temporal_k"]
     sigma = torch.tensor([kw["sigma_angle"] if c else kw["sigma"] for c in env.periodic])
+    # One shared circle radius, learned unless --circle-radius fixes it. Not weight-decayed.
+    log_radius = torch.nn.Parameter(torch.tensor(float(np.log(kw["circle_radius"] or 1.0)), dtype=torch.float32, device=dev),
+                                    requires_grad=kw["circle_radius"] is None)
+    if layout.circ and kw["circle_radius"] is None:
+        opt.add_param_group({"params": [log_radius], "weight_decay": 0.0})
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, kw["enc_epochs"] * kw["enc_steps_per_epoch"])
 
     # Input centering: mean frame over the positions stage 1 will see.
     with torch.no_grad():
@@ -190,6 +198,7 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 r = torch.randint(Q.shape[0], (bs,), generator=g)
                 t = torch.randint(Q.shape[1] - k, (bs,), generator=g)
                 qa, qb = Q[r, t], Q[r, t + k]
+            radius = log_radius.exp()
             za = layout.embedding(enc(render_obs(env, qa.to(dev), kw)), radius)
             zb = layout.embedding(enc(render_obs(env, qb.to(dev), kw)), radius)
             loss = gaussian_info_nce(za, zb, kw["tau"])
@@ -199,12 +208,17 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
             sched.step()
             tot += loss.item()
         writer.add_scalar("stage1/loss", tot / kw["enc_steps_per_epoch"], ep)
+        if layout.circ:
+            writer.add_scalar("stage1/circle_radius", log_radius.exp().item(), ep)
         if (ep + 1) % max(1, kw["enc_epochs"] // 10) == 0 or ep + 1 == kw["enc_epochs"]:
             rep = probe_chart(env, layout, enc, kw, dev)
             for key, v in rep.items():
                 writer.add_scalar(key, v, ep)
+            if layout.circ:
+                rep = {"stage1/circle_radius": log_radius.exp().item(), **rep}
             summary = "  ".join(f"{key.removeprefix('stage1/')} {v:.4f}" for key, v in rep.items())
             tqdm.write(f"  stage1 ep {ep + 1}: loss {tot / kw['enc_steps_per_epoch']:.4f}  {summary}")
+    enc.circle_radius = float(log_radius.exp().item())
     return enc
 
 
@@ -440,9 +454,8 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
               help="jitter: position std of flat coordinates (world units)")
 @click.option("--sigma-angle", type=float, default=0.1, show_default=True, help="jitter: std of angles (rad)")
 @click.option("--circle-radius", type=float, default=None,
-              help="Radius of each angle's circle in the InfoNCE embedding, which sets how much angles "
-                   "count against flat coordinates [default: sqrt(tau/2)/sigma_angle, which matches "
-                   "Gaussian angle jitter of std sigma_angle]")
+              help="Fix the radius of each angle's circle in the InfoNCE embedding [default: learned]. "
+                   "For Gaussian angle jitter of std s, the matched value is sqrt(tau/2)/s.")
 @click.option("--temporal-k", type=int, default=1, show_default=True)
 @click.option("--tau", type=float, default=1.0, show_default=True)
 @click.option("--pixel-noise", type=float, default=0.0, show_default=True)
@@ -482,8 +495,6 @@ def main(**kw):
     if env.physics is None and "canonical" in (kw["h_source"], kw["r_source"], kw["b_source"]):
         raise click.UsageError(f"env {env.name!r} has no canonical physics; use learned/fixed sources")
     kw["dt"] = env.dt if kw["dt"] is None else kw["dt"]
-    if kw["circle_radius"] is None:
-        kw["circle_radius"] = float(np.sqrt(kw["tau"] / 2) / kw["sigma_angle"])
     d = env.q_dim
     layout = ChartLayout(env.periodic)
 
@@ -510,6 +521,8 @@ def main(**kw):
             enc.load_state_dict(torch.load(kw["encoder_ckpt"], map_location=device))
         else:
             enc = train_encoder(env, layout, train_raw, kw, device, writer)
+            if layout.circ:
+                results["stage1/circle_radius"] = enc.circle_radius
         torch.save(enc.state_dict(), run_dir / "encoder.pt")
         probe = probe_chart(env, layout, enc, kw, device)
         results.update(probe)
