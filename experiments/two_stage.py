@@ -1,0 +1,610 @@
+"""Two-stage identifiability experiment on any ``data.envs`` environment: pixels -> (q, q̇) -> PH dynamics.
+
+The env-generic version of ``point_mass_two_stage.py`` (which stays as the
+record of the point-mass runs). The environment supplies the physics, the
+renderer and the ground truth used for metrics; see ``data/envs.py``.
+
+  Stage 1 (kinematic). A single-frame encoder is trained with Gaussian
+  InfoNCE on a product of lines and circles: one unnormalised output per flat
+  position coordinate, and one 2-vector per angle, projected onto a circle of
+  radius ``--circle-radius``. q̂_t reads the flat outputs directly and each
+  angle as atan2 of its 2-vector. Angles are unwrapped along each rollout and
+  p̂ is a finite difference of q̂, so velocity is never learned.
+
+  Stage 2 (dynamic). ``HamiltonianFlowModel(latent_dim=2·q_dim,
+  phi_source="identity", periodic_q=env.periodic)`` is trained directly on the
+  (q̂, p̂) episodes by closed-loop rollout MSE in state space (seed from one
+  state). Angles enter its learned nets as (cos, sin), and angle errors in the
+  loss are wrapped to (−π, π].
+
+The only privileged structure stage 1 uses (beyond Δt and the actions, which
+stage 2 assumes anyway) is how many position coordinates are flat and how
+many are angles; with ``--pair-mode jitter`` it also uses true positions to
+build the positive pairs.
+
+``--state-source`` picks the rung:
+
+  true      ground-truth (q, q̇)
+  true_fd   true q, finite-difference q̇
+  encoded   encoder q̂, finite-difference p̂
+
+Metrics:
+  chart/* (flat coordinates)   affine fit q̂ ≈ A q + b (R², residual), and A's
+             singular values: equal singular values = similarity (rotation/
+             reflection + scale), the Zimmermann et al. 2021 prediction for
+             Gaussian InfoNCE with --pair-mode jitter.
+  chart/*_q<j> (angle j)       a circle can only be recovered up to φ = ±θ + c:
+             orientation (±1), offset c, mean |angle error|, and the slope of
+             φ̇ against θ̇ (±1 for an isometric chart; unlike the flat part,
+             the angle's scale is fixed in radians).
+  chart/vel_r2                 p̂ against the velocity the fitted chart predicts.
+  stage1/winding_ok_q<j>, stage1/fold_frac_q<j>
+             walk angle j once around at fixed other coordinates: fraction of
+             walks whose φ also goes once around (|winding| = 1; 0 means a
+             fold/collapse, 2 a double cover), and fraction of steps where φ
+             moves against the majority direction (0 for a monotone chart).
+  energy/*   learned H against the true energy at matched samples: one affine
+             fit (affine_r2) and a per-component fit H ≈ Σ a_i E_i + k
+             (component_r2, a_<name>), over the env's energetically decoupled
+             components (per axis for the point mass).
+
+Stage-1 positive pairs (``--pair-mode``):
+  jitter    renders at q and q + N(0, diag(σ²)), q from the env's
+            sample_positions; σ is --sigma for flat coordinates and
+            --sigma-angle for angles (uses the true position to build pairs)
+  temporal  frames (x_t, x_{t+k}) from the training rollouts (no ground truth)
+
+Environment parameters go in ``--env-kw`` as a YAML mapping, e.g.
+``--env-kw '{damping: 0.1, drag: 0.0}'`` (or an ``env_kw:`` mapping in --config).
+
+Run (workstation):
+    just run experiments/two_stage.py --env point_mass --state-source encoded
+    just run experiments/two_stage.py --env pendulum --state-source encoded
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+
+import click
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import torch
+import torch.nn.functional as F
+import yaml
+from torch.utils.data import DataLoader
+from torch.utils.tensorboard import SummaryWriter
+from tqdm import tqdm
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), ".."))
+
+from data.envs import ENVS, TwoStageEnv, make_env  # noqa: E402
+from data.point_mass import StateDataset  # noqa: E402
+from experiments.pendulum_two_stage import FrameEncoder  # noqa: E402
+from experiments.point_mass_two_stage import affine_fit, gaussian_info_nce  # noqa: E402
+from hamilton_rl.checkpoint import make_run_dir  # noqa: E402
+from hamilton_rl.cli_config import config_option  # noqa: E402
+from hamilton_rl.models import HamiltonianFlowModel  # noqa: E402
+
+
+class YamlMapping(click.ParamType):
+    """A mapping given as YAML text on the CLI, or as a mapping directly in --config."""
+
+    name = "yaml-mapping"
+
+    def convert(self, value, param, ctx):
+        if isinstance(value, dict):
+            return value
+        try:
+            out = yaml.safe_load(value) if value else {}
+        except yaml.YAMLError as e:
+            self.fail(f"not valid YAML: {e}", param, ctx)
+        if not isinstance(out, dict):
+            self.fail(f"expected a mapping like '{{damping: 0.1}}', got {value!r}", param, ctx)
+        return out
+
+
+def wrap(a):
+    """Wrap angles to [−π, π) (numpy)."""
+    return (a + np.pi) % (2 * np.pi) - np.pi
+
+
+def wrap_t(a: torch.Tensor) -> torch.Tensor:
+    """Wrap angles to (−π, π] (torch, differentiable with unit slope)."""
+    return torch.atan2(torch.sin(a), torch.cos(a))
+
+
+class ChartLayout:
+    """Encoder output layout: the flat coordinates' outputs, then one 2-vector per angle.
+
+    Only the counts matter for training; the env's coordinate order is kept so
+    metrics can compare latent coordinate j with true coordinate j.
+    """
+
+    def __init__(self, periodic: tuple[bool, ...]):
+        self.periodic = tuple(periodic)
+        self.flat = [i for i, c in enumerate(periodic) if not c]
+        self.circ = [i for i, c in enumerate(periodic) if c]
+        self.width = len(self.flat) + 2 * len(self.circ)
+
+    def embedding(self, z: torch.Tensor, radius: float) -> torch.Tensor:
+        """Point in R^n_flat × (radius·S¹)^n_circ that InfoNCE compares."""
+        nf = len(self.flat)
+        if not self.circ:
+            return z
+        u = F.normalize(z[:, nf:].reshape(len(z), -1, 2), dim=-1) * radius
+        return torch.cat([z[:, :nf], u.reshape(len(z), -1)], dim=-1)
+
+    def positions(self, z: torch.Tensor) -> torch.Tensor:
+        """(B, width) encoder outputs -> (B, q_dim) chart coordinates (angles in (−π, π])."""
+        nf = len(self.flat)
+        q = z.new_empty(len(z), len(self.periodic))
+        q[:, self.flat] = z[:, :nf]
+        pairs = z[:, nf:].reshape(len(z), -1, 2)
+        q[:, self.circ] = torch.atan2(pairs[..., 1], pairs[..., 0])
+        return q
+
+
+# ---------------------------------------------------------------------------
+# Stage 1
+# ---------------------------------------------------------------------------
+
+
+def render_obs(env: TwoStageEnv, q: torch.Tensor, kw) -> torch.Tensor:
+    x = env.render(q, kw["img_size"])
+    if kw["pixel_noise"] > 0:
+        x = x + kw["pixel_noise"] * torch.randn_like(x)
+    return x
+
+
+def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev, writer) -> FrameEncoder:
+    g = torch.Generator().manual_seed(kw["seed"])
+    d = env.q_dim
+    enc = FrameEncoder(3, layout.width, img_size=kw["img_size"]).to(dev)
+    opt = torch.optim.AdamW(enc.parameters(), lr=kw["enc_lr"])
+    sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, kw["enc_epochs"] * kw["enc_steps_per_epoch"])
+    Q = torch.stack([s[:, :d] for s, _ in train_episodes])  # (N, T+1, d)
+    bs, k, radius = kw["enc_batch_size"], kw["temporal_k"], kw["circle_radius"]
+    sigma = torch.tensor([kw["sigma_angle"] if c else kw["sigma"] for c in env.periodic])
+
+    # Input centering: mean frame over the positions stage 1 will see.
+    with torch.no_grad():
+        if kw["pair_mode"] == "temporal":
+            sample = Q.reshape(-1, d)[torch.randint(Q.shape[0] * Q.shape[1], (8192,), generator=g)]
+        else:
+            sample = env.sample_positions(8192, g)
+        enc.x_mean.copy_(torch.cat([env.render(c.to(dev), kw["img_size"]) for c in sample.split(2048)]).mean(0))
+
+    for ep in tqdm(range(kw["enc_epochs"]), desc="Stage 1 (encoder)", dynamic_ncols=True):
+        enc.train()
+        tot = 0.0
+        for _ in range(kw["enc_steps_per_epoch"]):
+            if kw["pair_mode"] == "jitter":
+                qa = env.sample_positions(bs, g)
+                qb = qa + sigma * torch.randn(bs, d, generator=g)
+            else:
+                r = torch.randint(Q.shape[0], (bs,), generator=g)
+                t = torch.randint(Q.shape[1] - k, (bs,), generator=g)
+                qa, qb = Q[r, t], Q[r, t + k]
+            za = layout.embedding(enc(render_obs(env, qa.to(dev), kw)), radius)
+            zb = layout.embedding(enc(render_obs(env, qb.to(dev), kw)), radius)
+            loss = gaussian_info_nce(za, zb, kw["tau"])
+            opt.zero_grad()
+            loss.backward()
+            opt.step()
+            sched.step()
+            tot += loss.item()
+        writer.add_scalar("stage1/loss", tot / kw["enc_steps_per_epoch"], ep)
+        if (ep + 1) % max(1, kw["enc_epochs"] // 10) == 0 or ep + 1 == kw["enc_epochs"]:
+            rep = probe_chart(env, layout, enc, kw, dev)
+            for key, v in rep.items():
+                writer.add_scalar(key, v, ep)
+            summary = "  ".join(f"{key.removeprefix('stage1/')} {v:.4f}" for key, v in rep.items())
+            tqdm.write(f"  stage1 ep {ep + 1}: loss {tot / kw['enc_steps_per_epoch']:.4f}  {summary}")
+    return enc
+
+
+@torch.no_grad()
+def encode_positions(env: TwoStageEnv, layout: ChartLayout, enc, q: torch.Tensor, kw, dev) -> torch.Tensor:
+    """(..., q_dim) true positions -> (..., q_dim) chart coordinates of their rendered frames."""
+    enc.eval()
+    flat = q.reshape(-1, env.q_dim)
+    out = [layout.positions(enc(render_obs(env, flat[c : c + 4096].to(dev), kw))).cpu()
+           for c in range(0, len(flat), 4096)]
+    return torch.cat(out).reshape(q.shape)
+
+
+def probe_chart(env: TwoStageEnv, layout: ChartLayout, enc, kw, dev) -> dict:
+    """Chart quality on fixed probe positions (no dynamics involved).
+
+    Flat part: affine fit on a sample of positions. Each angle: walk it once
+    around at 8 fixed settings of the other coordinates (clean frames).
+    """
+    g = torch.Generator().manual_seed(12345)
+    rep = {}
+    if layout.flat:
+        f = layout.flat
+        q = env.sample_positions(4096, g)
+        qh = encode_positions(env, layout, enc, q, kw, dev)
+        A, _, r2, _ = affine_fit(q[:, f].numpy(), qh[:, f].numpy())
+        sv = np.linalg.svd(A, compute_uv=False)
+        rep.update({"stage1/probe_affine_r2": r2, "stage1/probe_sv_ratio": float(sv[-1] / sv[0]),
+                    "stage1/probe_scale": float(np.prod(sv) ** (1.0 / len(f)))})
+    n_walk = 512
+    base = env.sample_positions(8, g)
+    walk = torch.linspace(-np.pi, np.pi, n_walk + 1)[:-1]
+    clean = {**kw, "pixel_noise": 0.0}
+    for j in layout.circ:
+        q = base[:, None, :].repeat(1, n_walk, 1)
+        q[:, :, j] = walk
+        phi = encode_positions(env, layout, enc, q, clean, dev)[..., j].numpy()  # (8, n_walk)
+        dphi = wrap(np.diff(np.concatenate([phi, phi[:, :1]], axis=1), axis=1))
+        winding = np.round(dphi.sum(1) / (2 * np.pi))
+        major = np.where(dphi.sum(1, keepdims=True) < 0, -1.0, 1.0)
+        rep[f"stage1/winding_ok_q{j}"] = float(np.mean(np.abs(winding) == 1))
+        rep[f"stage1/fold_frac_q{j}"] = float(np.mean(np.sign(dphi) == -major))
+    return rep
+
+
+# ---------------------------------------------------------------------------
+# Building (q, p̂) episodes
+# ---------------------------------------------------------------------------
+
+
+def build_episodes(env: TwoStageEnv, layout: ChartLayout, episodes, source, kw, enc=None, dev=None):
+    """Return (model-coordinate episodes (q, q̇-estimate), matched true states)."""
+    d = env.q_dim
+    if source == "true":
+        return [(torch.cat([s[:, :d], env.velocity(s)], -1), a) for s, a in episodes], [s for s, _ in episodes]
+    Q = torch.stack([s[:, :d] for s, _ in episodes])  # (N, T+1, d)
+    if source == "encoded":
+        Q = encode_positions(env, layout, enc, Q, kw, dev)
+    if layout.circ:  # continuous angles along time, so finite differences don't see the 2π jumps
+        Q[..., layout.circ] = torch.from_numpy(np.unwrap(Q[..., layout.circ].numpy(), axis=1)).to(Q.dtype)
+    out, truth = [], []
+    for e, (states, actions) in enumerate(episodes):
+        q = Q[e]
+        if kw["fd_scheme"] == "central":
+            p = (q[2:] - q[:-2]) / (2 * env.dt)
+            idx = torch.arange(1, len(q) - 1)
+        else:
+            p = (q[1:] - q[:-1]) / env.dt
+            idx = torch.arange(1, len(q))
+        out.append((torch.cat([q[idx], p], -1), actions[idx[:-1]]))
+        truth.append(states[idx])
+    return out, truth
+
+
+# ---------------------------------------------------------------------------
+# Metrics / figures
+# ---------------------------------------------------------------------------
+
+
+def state_error(pred: torch.Tensor, target: torch.Tensor, circ_mask: torch.Tensor) -> torch.Tensor:
+    """pred − target, with angle coordinates wrapped (a full turn off is no error)."""
+    diff = pred - target
+    return torch.where(circ_mask, wrap_t(diff), diff)
+
+
+def chart_report(env: TwoStageEnv, layout: ChartLayout, model_eps, truth) -> dict:
+    d = env.q_dim
+    qh = torch.cat([s[:, :d] for s, _ in model_eps]).numpy()
+    ph = torch.cat([s[:, d:] for s, _ in model_eps]).numpy()
+    q = torch.cat([s[:, :d] for s in truth]).numpy()
+    v = torch.cat([env.velocity(s) for s in truth]).numpy()
+    rep = {}
+    pv = np.zeros_like(ph)  # velocity the fitted chart predicts for p̂
+    f = layout.flat
+    if f:
+        A, _, r2, rmse = affine_fit(q[:, f], qh[:, f])
+        U, sv, Vt = np.linalg.svd(A)
+        scale = float(np.prod(sv) ** (1.0 / len(f)))
+        pv[:, f] = v[:, f] @ A.T
+        rep.update({
+            "chart/affine_r2": r2,
+            "chart/affine_rmse_rel": rmse / scale,
+            "chart/scale": scale,
+            "chart/sv_ratio": float(sv[-1] / sv[0]),
+            "chart/det_sign": float(np.sign(np.linalg.det(A))),
+        })
+        if len(f) == 2:  # rotation angle of the closest similarity (polar decomposition)
+            Rm = U @ Vt
+            rep["chart/rotation_deg"] = float(np.degrees(np.arctan2(Rm[1, 0], Rm[0, 0])))
+    for j in layout.circ:
+        best = None
+        for sgn in (1.0, -1.0):
+            dlt = qh[:, j] - sgn * q[:, j]
+            off = float(np.angle(np.exp(1j * dlt).mean()))
+            err = float(np.abs(wrap(dlt - off)).mean())
+            if best is None or err < best[0]:
+                best = (err, sgn, off)
+        err, sgn, off = best
+        pv[:, j] = sgn * v[:, j]
+        k, _, r2v, _ = affine_fit(v[:, [j]], ph[:, [j]])
+        rep.update({
+            f"chart/angle_err_rad_q{j}": err,
+            f"chart/orientation_q{j}": sgn,
+            f"chart/offset_rad_q{j}": off,
+            f"chart/vel_slope_q{j}": float(k[0, 0]),
+            f"chart/vel_r2_q{j}": r2v,
+        })
+    rep["chart/vel_r2"] = float(1.0 - ((ph - pv) ** 2).sum() / ((ph - ph.mean(0)) ** 2).sum())
+    return rep
+
+
+@torch.no_grad()
+def energy_report(env: TwoStageEnv, model, model_eps, truth, device):
+    model.eval()
+    d = env.q_dim
+    S = torch.cat([s for s, _ in model_eps]).to(device)
+    H = model.hamiltonian(S[:, :d], S[:, d:]).reshape(-1).cpu().numpy()
+    Ei = np.concatenate([env.energy_components(s) for s in truth])
+    E = Ei.sum(1)
+    a, b = np.polyfit(E, H, 1)
+    r2 = 1.0 - ((H - (a * E + b)) ** 2).sum() / ((H - H.mean()) ** 2).sum()
+    W, _, r2_comp, _ = affine_fit(Ei, H[:, None])
+    rep = {
+        "energy/affine_r2": float(r2),
+        "energy/slope": float(a),
+        "energy/intercept": float(b),
+        "energy/component_r2": float(r2_comp),
+    }
+    rep.update({f"energy/a_{n}": float(W[0, i]) for i, n in enumerate(env.energy_names)})
+    return rep, E, H
+
+
+def energy_figure(env: TwoStageEnv, E, H, rep) -> plt.Figure:
+    fig, ax = plt.subplots(figsize=(6, 5))
+    i = np.random.default_rng(0).choice(len(E), size=min(5000, len(E)), replace=False)
+    ax.scatter(E[i], H[i], s=3, alpha=0.25)
+    x = np.array([E.min(), E.max()])
+    comps = ", ".join(f"a_{n}={rep[f'energy/a_{n}']:.2f}" for n in env.energy_names)
+    ax.plot(x, rep["energy/slope"] * x + rep["energy/intercept"], color="crimson",
+            label=f"affine R² = {rep['energy/affine_r2']:.3f}\n"
+                  f"per-component R² = {rep['energy/component_r2']:.3f} ({comps})")
+    ax.set_xlabel("E_true at matched samples")
+    ax.set_ylabel("H_learned(q̂, p̂)")
+    ax.legend(fontsize=8)
+    fig.tight_layout()
+    return fig
+
+
+def chart_figure(env: TwoStageEnv, layout: ChartLayout, model_eps, truth, rep) -> plt.Figure:
+    """Flat part: the first two flat chart coordinates, coloured by each true flat
+    coordinate. Each angle: true θ against the chart angle minus its offset."""
+    d = env.q_dim
+    qh = torch.cat([s[:, :d] for s, _ in model_eps]).numpy()
+    q = torch.cat([s[:, :d] for s in truth]).numpy()
+    i = np.random.default_rng(0).choice(len(q), size=min(6000, len(q)), replace=False)
+    f = layout.flat
+    fig, ax = plt.subplots(1, d, figsize=(5.5 * d, 5), squeeze=False)
+    panels = iter(ax[0])
+    if f:
+        x = qh[i, f[0]]
+        y = qh[i, f[1]] if len(f) > 1 else np.zeros(len(i))
+        for j in f:
+            a = next(panels)
+            sc = a.scatter(x, y, c=q[i, j], s=2, cmap="coolwarm")
+            a.set_title(f"flat chart coloured by true q_{j}")
+            a.set_aspect("equal")
+            fig.colorbar(sc, ax=a)
+    for j in layout.circ:
+        a = next(panels)
+        a.scatter(wrap(q[i, j]), wrap(qh[i, j] - rep[f"chart/offset_rad_q{j}"]), s=2, alpha=0.3)
+        a.set_xlabel(f"true q_{j} (wrapped)")
+        a.set_ylabel("chart angle − offset (wrapped)")
+        a.set_title(f"angle q_{j}: orientation {rep[f'chart/orientation_q{j}']:+.0f}, "
+                    f"mean |err| {rep[f'chart/angle_err_rad_q{j}']:.3f} rad")
+    fig.tight_layout()
+    return fig
+
+
+@torch.no_grad()
+def rollout_loss(model, eps, d, circ_mask, device) -> float:
+    model.eval()
+    S = torch.stack([s for s, _ in eps]).to(device)
+    A = torch.stack([a for _, a in eps]).to(device)
+    q, p = S[:, 0, :d], S[:, 0, d:]
+    tot = 0.0
+    for t in range(A.shape[1]):
+        q, p = model.controlled_step(q, p, A[:, t])
+        tot += state_error(torch.cat([q, p], -1), S[:, t + 1], circ_mask).pow(2).mean().item()
+    return tot / A.shape[1]
+
+
+# ---------------------------------------------------------------------------
+# CLI
+# ---------------------------------------------------------------------------
+
+
+@click.command()
+@config_option
+@click.option("--env", "env_name", type=click.Choice(sorted(ENVS)), default="point_mass", show_default=True)
+@click.option("--env-kw", type=YamlMapping(), default="{}", show_default=True,
+              help="Env parameters as a YAML mapping (see the env's dataclass fields in data/envs.py)")
+@click.option("--state-source", type=click.Choice(["true", "true_fd", "encoded"]), default="encoded", show_default=True)
+@click.option("--seed", type=int, default=0, show_default=True)
+# data
+@click.option("--n-episodes", type=int, default=200, show_default=True)
+@click.option("--n-val-episodes", type=int, default=50, show_default=True)
+@click.option("--max-steps", type=int, default=200, show_default=True)
+@click.option("--fd-scheme", type=click.Choice(["central", "backward"]), default="central", show_default=True)
+# stage 1
+@click.option("--encoder-ckpt", type=click.Path(exists=True, dir_okay=False), default=None)
+@click.option("--pair-mode", type=click.Choice(["jitter", "temporal"]), default="jitter", show_default=True)
+@click.option("--sigma", type=float, default=0.15, show_default=True,
+              help="jitter: position std of flat coordinates (world units)")
+@click.option("--sigma-angle", type=float, default=0.1, show_default=True, help="jitter: std of angles (rad)")
+@click.option("--circle-radius", type=float, default=None,
+              help="Radius of each angle's circle in the InfoNCE embedding, which sets how much angles "
+                   "count against flat coordinates [default: sqrt(tau/2)/sigma_angle, which matches "
+                   "Gaussian angle jitter of std sigma_angle]")
+@click.option("--temporal-k", type=int, default=1, show_default=True)
+@click.option("--tau", type=float, default=1.0, show_default=True)
+@click.option("--pixel-noise", type=float, default=0.0, show_default=True)
+@click.option("--img-size", type=int, default=64, show_default=True)
+@click.option("--enc-epochs", type=int, default=30, show_default=True)
+@click.option("--enc-steps-per-epoch", type=int, default=150, show_default=True)
+@click.option("--enc-batch-size", type=int, default=256, show_default=True)
+@click.option("--enc-lr", type=float, default=1e-3, show_default=True)
+# stage 2 model
+@click.option("--dt", type=float, default=None, help="Model integration step [default: the env's dt]")
+@click.option("--h-source", type=click.Choice(["learned", "canonical"]), default="learned", show_default=True)
+@click.option("--r-source", type=click.Choice(["learned", "fixed_damping", "canonical"]), default="learned", show_default=True)
+@click.option("--b-source", type=click.Choice(["learned", "fixed_ones", "canonical"]), default="learned", show_default=True)
+@click.option("--quadratic-t/--no-quadratic-t", default=True, show_default=True)
+@click.option("--state-dep-r/--no-state-dep-r", default=True, show_default=True,
+              help="Needed for a learned R to express quadratic drag")
+@click.option("--integrator", type=click.Choice(["rk4", "leapfrog"]), default="leapfrog", show_default=True)
+# stage 2 training
+@click.option("--epochs", type=int, default=3000, show_default=True)
+@click.option("--batch-size", type=int, default=16, show_default=True)
+@click.option("--h-lr", type=float, default=1e-4, show_default=True)
+@click.option("--structural-lr", type=float, default=1e-2, show_default=True)
+@click.option("--grad-clip", type=float, default=1.0, show_default=True)
+@click.option("--seq-len-start", type=int, default=5, show_default=True)
+@click.option("--max-seq-len", type=int, default=50, show_default=True,
+              help="Training rollouts are random windows of at most this length")
+@click.option("--curriculum-epochs", type=int, default=1000, show_default=True)
+@click.option("--log-every", type=int, default=5, show_default=True)
+@click.option("--val-every", type=int, default=50, show_default=True)
+def main(**kw):
+    sys.stdout.reconfigure(line_buffering=True)
+    try:
+        env = make_env(kw["env_name"], **kw["env_kw"])
+    except TypeError as e:
+        raise click.BadParameter(str(e), param_hint="'--env-kw'") from e
+    kw["env_kw"] = env.params()  # record the full resolved env parameters
+    if env.physics is None and "canonical" in (kw["h_source"], kw["r_source"], kw["b_source"]):
+        raise click.UsageError(f"env {env.name!r} has no canonical physics; use learned/fixed sources")
+    kw["dt"] = env.dt if kw["dt"] is None else kw["dt"]
+    if kw["circle_radius"] is None:
+        kw["circle_radius"] = float(np.sqrt(kw["tau"] / 2) / kw["sigma_angle"])
+    d = env.q_dim
+    layout = ChartLayout(env.periodic)
+
+    torch.manual_seed(kw["seed"])
+    np.random.seed(kw["seed"])
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    circ_mask = torch.tensor(list(env.periodic) + [False] * d, device=device)
+    print(f"Device: {device}  env={env.name}  state_source={kw['state_source']}  periodic={env.periodic}")
+    tag = f"two_stage_{env.name}_{kw['state_source']}"
+    writer = SummaryWriter(comment=f"_{tag}")
+    run_dir = make_run_dir(tag)
+    writer.add_text("hparams", "```\n" + yaml.dump(kw, sort_keys=False) + "\n```")
+
+    train_raw = env.collect(kw["n_episodes"], kw["max_steps"])
+    val_raw = env.collect(kw["n_val_episodes"], kw["max_steps"])
+    print(f"  Collected {len(train_raw)} train / {len(val_raw)} val episodes ({kw['max_steps']} steps each).")
+
+    # ---- Stage 1 ----
+    enc = None
+    results = {}
+    if kw["state_source"] == "encoded":
+        if kw["encoder_ckpt"]:
+            enc = FrameEncoder(3, layout.width, img_size=kw["img_size"]).to(device)
+            enc.load_state_dict(torch.load(kw["encoder_ckpt"], map_location=device))
+        else:
+            enc = train_encoder(env, layout, train_raw, kw, device, writer)
+        torch.save(enc.state_dict(), run_dir / "encoder.pt")
+        probe = probe_chart(env, layout, enc, kw, device)
+        results.update(probe)
+        bad = [j for j in layout.circ if probe[f"stage1/winding_ok_q{j}"] < 1 or probe[f"stage1/fold_frac_q{j}"] > 0]
+        if bad:
+            print(f"WARNING: stage-1 chart is not a diffeomorphism of the circle for angle(s) {bad}; "
+                  "finite-difference velocities will have jumps there.")
+
+    train_eps, _ = build_episodes(env, layout, train_raw, kw["state_source"], kw, enc, device)
+    val_eps, val_truth = build_episodes(env, layout, val_raw, kw["state_source"], kw, enc, device)
+    if kw["state_source"] != "true":
+        rep = chart_report(env, layout, val_eps, val_truth)
+        results.update(rep)
+        for k, v in rep.items():
+            writer.add_scalar(k, v, 0)
+        fig = chart_figure(env, layout, val_eps, val_truth, rep)
+        writer.add_figure("chart/scatter", fig, 0)
+        fig.savefig(run_dir / "chart.png", dpi=110)
+        plt.close(fig)
+        print("Stage 1 chart:", {k: round(v, 4) for k, v in rep.items()})
+
+    # ---- Stage 2 ----
+    loader = DataLoader(StateDataset(train_eps), batch_size=kw["batch_size"], shuffle=True,
+                        pin_memory=device.type == "cuda")
+    model = HamiltonianFlowModel(
+        latent_dim=2 * d, control_dim=env.control_dim, separable=True, h_source=kw["h_source"],
+        r_source=kw["r_source"], b_source=kw["b_source"], dt=kw["dt"],
+        damping=getattr(env, "damping", 0.0), drag=getattr(env, "drag", 0.0),
+        integrator=kw["integrator"], quadratic_t=kw["quadratic_t"], state_dep_r=kw["state_dep_r"],
+        # physics only selects the canonical h/r/b modules; with all-learned sources it is unused.
+        physics=env.physics or "pendulum", phi_source="identity", periodic_q=env.periodic,
+    ).to(device)
+    struct = model.structural_parameters()
+    struct_ids = {id(p) for p in struct}
+    rest = [p for p in model.parameters() if id(p) not in struct_ids]
+    groups = [g for g in ({"params": rest, "lr": kw["h_lr"]}, {"params": struct, "lr": kw["structural_lr"]}) if g["params"]]
+    opt = torch.optim.Adam(groups)
+    print(f"Stage 2 parameters: {sum(p.numel() for p in model.parameters()):,}")
+
+    T_full = train_eps[0][1].shape[0]
+    max_len = min(kw["max_seq_len"], T_full)
+    for epoch in tqdm(range(kw["epochs"]), desc="Stage 2 (dynamics)", dynamic_ncols=True):
+        frac = min(1.0, (epoch + 1) / max(1, kw["curriculum_epochs"]))
+        seq_len = int(round(kw["seq_len_start"] + frac * (max_len - kw["seq_len_start"])))
+        model.train()
+        tot = 0.0
+        for states, actions in loader:
+            states, actions = states.to(device), actions.to(device)
+            t0 = np.random.randint(0, T_full - seq_len + 1)  # random window start
+            q, p = states[:, t0, :d], states[:, t0, d:]
+            loss = 0.0
+            for i in range(seq_len):
+                q, p = model.controlled_step(q, p, actions[:, t0 + i])
+                loss = loss + state_error(torch.cat([q, p], -1), states[:, t0 + i + 1], circ_mask).pow(2).mean()
+            loss = loss / seq_len
+            opt.zero_grad()
+            loss.backward()
+            if kw["grad_clip"] > 0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), kw["grad_clip"])
+            opt.step()
+            tot += loss.item()
+        if (epoch + 1) % kw["log_every"] == 0:
+            writer.add_scalar("train/loss", tot / len(loader), epoch)
+            writer.add_scalar("train/seq_len", seq_len, epoch)
+        last = epoch + 1 == kw["epochs"]
+        if kw["val_every"] > 0 and ((epoch + 1) % kw["val_every"] == 0 or last):
+            vl = rollout_loss(model, val_eps, d, circ_mask, device)
+            writer.add_scalar("val/rollout_loss", vl, epoch)
+            rep, E, H = energy_report(env, model, val_eps, val_truth, device)
+            for k, v in rep.items():
+                writer.add_scalar(k, v, epoch)
+            if last:
+                fig = energy_figure(env, E, H, rep)
+                writer.add_figure("energy/scatter", fig, epoch)
+                fig.savefig(run_dir / "energy.png", dpi=110)
+                plt.close(fig)
+            tqdm.write(f"  epoch {epoch + 1:5d} seq_len={seq_len:3d} loss={tot / len(loader):.5f} "
+                       f"val={vl:.5f} affine_R2={rep['energy/affine_r2']:.4f} "
+                       f"component_R2={rep['energy/component_r2']:.4f}")
+
+    rep, _, _ = energy_report(env, model, val_eps, val_truth, device)
+    results.update(rep)
+    results["val/rollout_loss"] = rollout_loss(model, val_eps, d, circ_mask, device)
+    B = model.get_B().detach().cpu().numpy()
+    results.update({f"structure/B_{i}{j}": float(B[i, j]) for i in range(B.shape[0]) for j in range(B.shape[1])})
+    results = {k: float(v) for k, v in results.items()}
+    (run_dir / "results.yaml").write_text(yaml.dump({"hparams": kw, "results": results}, sort_keys=False))
+    torch.save({"config": model.config, "env": env.name, "env_kw": kw["env_kw"], "state_dict": model.state_dict()},
+               run_dir / "dynamics.pt")
+    print("\nResults:\n" + yaml.dump(results, sort_keys=False))
+    print(f"Wrote {run_dir}")
+    writer.close()
+    sys.stdout.flush()
+    os._exit(0)
+
+
+if __name__ == "__main__":
+    main()

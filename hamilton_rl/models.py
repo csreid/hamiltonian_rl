@@ -493,6 +493,36 @@ class QuadraticKinetic(nn.Module):
         return 0.5 * Lp.pow(2).sum(dim=-1, keepdim=True)
 
 
+def _periodic_or_none(periodic) -> tuple[bool, ...] | None:
+    """Normalise a periodic-coordinate mask: None when no coordinate is periodic."""
+    if periodic is None:
+        return None
+    periodic = tuple(bool(c) for c in periodic)
+    return periodic if any(periodic) else None
+
+
+class PeriodicEmbed(nn.Module):
+    """(..., n) -> (..., n_flat + 2·n_periodic): flat coordinates pass through,
+    each periodic one becomes (cos x, sin x).
+
+    The first layer of any learned net that reads an angle, so the net is
+    2π-periodic in it by construction: with unwrapped angles a spinning
+    trajectory reaches q = 50 rad, where a plain MLP has never seen data and
+    nothing ties V(q) to V(q + 2π). Parameter-free, so autograd through it
+    gives ∂/∂q directly and leapfrog needs no change.
+    """
+
+    def __init__(self, periodic: tuple[bool, ...]):
+        super().__init__()
+        self.register_buffer("_flat", torch.tensor([not c for c in periodic]), persistent=False)
+        self.register_buffer("_circ", torch.tensor(list(periodic)), persistent=False)
+        self.out_dim = (len(periodic) - sum(periodic)) + 2 * sum(periodic)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        a = x[..., self._circ]
+        return torch.cat([x[..., self._flat], torch.cos(a), torch.sin(a)], dim=-1)
+
+
 class MLPHamiltonianNet(nn.Module):
     """H(q, p) implemented as an MLP.
 
@@ -506,9 +536,17 @@ class MLPHamiltonianNet(nn.Module):
         separable:   if True, use T + V decomposition
         quadratic_t: if True (requires separable), T is a PSD quadratic form
                      (QuadraticKinetic) instead of a free MLP
+        periodic_q:  optional per-q-coordinate mask; periodic coordinates enter
+                     the potential (or joint) net as (cos q, sin q)
     """
 
-    def __init__(self, latent_dim: int, separable: bool = True, quadratic_t: bool = False):
+    def __init__(
+        self,
+        latent_dim: int,
+        separable: bool = True,
+        quadratic_t: bool = False,
+        periodic_q: tuple[bool, ...] | None = None,
+    ):
         super().__init__()
         if quadratic_t and not separable:
             raise ValueError(
@@ -517,6 +555,12 @@ class MLPHamiltonianNet(nn.Module):
             )
         self.separable = separable
         q_dim = latent_dim // 2
+        periodic_q = _periodic_or_none(periodic_q)
+        if periodic_q is not None and len(periodic_q) != q_dim:
+            raise ValueError(f"periodic_q has {len(periodic_q)} entries for q_dim={q_dim}")
+        # Joint (non-separable) net only: embeds q before concatenating p.
+        self.q_embed = PeriodicEmbed(periodic_q) if periodic_q is not None and not separable else None
+        q_in = PeriodicEmbed(periodic_q).out_dim if periodic_q is not None else q_dim
 
         if separable:
             self.kinetic = QuadraticKinetic(q_dim) if quadratic_t else nn.Sequential(
@@ -526,8 +570,10 @@ class MLPHamiltonianNet(nn.Module):
                 nn.Softplus(),
                 nn.Linear(256, 1),
             )
+            embed = [PeriodicEmbed(periodic_q)] if periodic_q is not None else []
             self.potential = nn.Sequential(
-                nn.Linear(q_dim, 256),
+                *embed,
+                nn.Linear(q_in, 256),
                 nn.Softplus(),
                 nn.Linear(256, 256),
                 nn.Softplus(),
@@ -535,7 +581,7 @@ class MLPHamiltonianNet(nn.Module):
             )
         else:
             self.net = nn.Sequential(
-                nn.Linear(latent_dim, 256),
+                nn.Linear(q_in + (latent_dim - q_dim), 256),
                 nn.Softplus(),
                 nn.Linear(256, 256),
                 nn.Softplus(),
@@ -547,6 +593,8 @@ class MLPHamiltonianNet(nn.Module):
             T = self.kinetic(p).squeeze(-1)
             V = self.potential(q).squeeze(-1)
             return T + V
+        if self.q_embed is not None:
+            q = self.q_embed(q)
         return self.net(torch.cat([q, p], dim=-1)).squeeze(-1)
 
 
@@ -1097,16 +1145,33 @@ class LearnedDissipationBlock(nn.Module):
     *full* phase-space point z (dim full_dim) to L(z)'s lower-triangular
     entries — zero-initialised so training starts from the constant baseline
     (see the original state-dependent-R design note this replaces).
+
+    periodic_q (state_dep only): per-q-coordinate mask over the first
+    full_dim // 2 entries of z; periodic ones enter the MLP as (cos q, sin q).
     """
 
-    def __init__(self, block_dim: int, full_dim: int, state_dep: bool):
+    def __init__(
+        self,
+        block_dim: int,
+        full_dim: int,
+        state_dep: bool,
+        periodic_q: tuple[bool, ...] | None = None,
+    ):
         super().__init__()
         self.block_dim = block_dim
+        self.full_dim = full_dim
         self.state_dep = state_dep
         if state_dep:
             n_tril = block_dim * (block_dim + 1) // 2
+            periodic_q = _periodic_or_none(periodic_q)
+            embed = []
+            if periodic_q is not None:
+                if len(periodic_q) != full_dim // 2:
+                    raise ValueError(f"periodic_q has {len(periodic_q)} entries for q_dim={full_dim // 2}")
+                embed = [PeriodicEmbed(periodic_q + (False,) * (full_dim - len(periodic_q)))]
             self.r_net = nn.Sequential(
-                nn.Linear(full_dim, 64),
+                *embed,
+                nn.Linear(embed[0].out_dim if embed else full_dim, 64),
                 nn.Tanh(),
                 nn.Linear(64, n_tril),
             )
@@ -1126,7 +1191,7 @@ class LearnedDissipationBlock(nn.Module):
             return L_lower + torch.diag(diag_pos)
         squeeze = z is None
         if z is None:
-            z = self.r_net[0].weight.new_zeros(1, self.r_net[0].in_features)
+            z = self.r_net[-1].weight.new_zeros(1, self.full_dim)
         entries = self.r_net(z)  # (B, block_dim*(block_dim+1)//2)
         L = entries.new_zeros(z.shape[0], self.block_dim, self.block_dim)
         L[:, self._tril_idx[0], self._tril_idx[1]] = entries
@@ -1184,6 +1249,12 @@ class HamiltonianFlowModel(nn.Module):
                      backstop against a learned, state-dependent R or B
                      leaking a nonzero rate into them some other way. None
                      (default) disables the ablation — every dim stays active.
+        periodic_q:  optional per-q-coordinate mask of angles. Learned nets
+                     that read q (the potential/joint H net and a state-
+                     dependent learned R) see each angle as (cos q, sin q), so
+                     they are 2π-periodic in it and q itself can stay
+                     unwrapped. Canonical modules are unaffected. None or
+                     all-False builds exactly the non-periodic model.
 
     Any h/r/b_source other than "learned" only ever applies to a designated
     "physical" sub-block of the (q, p) phase space, sized and pinned to a
@@ -1222,6 +1293,7 @@ class HamiltonianFlowModel(nn.Module):
         physics: str = "pendulum",
         active_phase_dims: int | None = None,
         phi_source: str = "learned",
+        periodic_q: tuple[bool, ...] | list[bool] | None = None,
     ):
         super().__init__()
         if physics not in _PHYSICS_REGISTRY:
@@ -1275,8 +1347,13 @@ class HamiltonianFlowModel(nn.Module):
             "physics": physics,
             "active_phase_dims": active_phase_dims,
             "phi_source": phi_source,
+            "periodic_q": None if periodic_q is None else [bool(c) for c in periodic_q],
         }
         q_dim = latent_dim // 2
+        periodic_q = _periodic_or_none(periodic_q)
+        if periodic_q is not None and len(periodic_q) != q_dim:
+            raise ValueError(f"periodic_q has {len(periodic_q)} entries for q_dim={q_dim}")
+        self.periodic_q = periodic_q
         p_dim = latent_dim - q_dim
         self.q_dim = q_dim
         self.n_phys = min(_phys_cfg["n_phys"], q_dim) if block_mode else q_dim
@@ -1311,16 +1388,22 @@ class HamiltonianFlowModel(nn.Module):
         # ── H ──
         if not block_mode:
             self.hamiltonian = MLPHamiltonianNet(
-                latent_dim, separable=separable, quadratic_t=quadratic_t
+                latent_dim, separable=separable, quadratic_t=quadratic_t, periodic_q=periodic_q
             )
         else:
             phys_h = (
                 _phys_cfg["hamiltonian_cls"]()
                 if h_source == "canonical"
-                else MLPHamiltonianNet(2 * self.n_phys, separable=True, quadratic_t=quadratic_t)
+                else MLPHamiltonianNet(
+                    2 * self.n_phys, separable=True, quadratic_t=quadratic_t,
+                    periodic_q=periodic_q and periodic_q[: self.n_phys],
+                )
             )
             nuis_h = (
-                MLPHamiltonianNet(2 * n_nuis, separable=True, quadratic_t=quadratic_t)
+                MLPHamiltonianNet(
+                    2 * n_nuis, separable=True, quadratic_t=quadratic_t,
+                    periodic_q=periodic_q and periodic_q[self.n_phys :],
+                )
                 if n_nuis > 0 and h_source != "canonical"
                 else None
             )
@@ -1341,13 +1424,13 @@ class HamiltonianFlowModel(nn.Module):
             # Exactly the old learn_structure=True branch: a single learned R
             # over the momentum block, R = [[0, 0], [0, L Lᵀ]] (nonzero qq-block
             # would break q̇ = ∂H/∂p), and a single learned B.
-            self._r_learned = LearnedDissipationBlock(q_dim, latent_dim, state_dep_r)
+            self._r_learned = LearnedDissipationBlock(q_dim, latent_dim, state_dep_r, periodic_q)
             self.B = nn.Parameter(torch.zeros(q_dim, control_dim))
             nn.init.normal_(self.B, std=1e-2)
             self._has_dissipation = True
         else:
             if r_source == "learned":
-                self._r_phys = LearnedDissipationBlock(self.n_phys, latent_dim, state_dep_r)
+                self._r_phys = LearnedDissipationBlock(self.n_phys, latent_dim, state_dep_r, periodic_q)
             elif r_source == "fixed_damping":
                 self.register_buffer(
                     "_r_phys_fixed", damping * torch.eye(self.n_phys)
@@ -1355,7 +1438,7 @@ class HamiltonianFlowModel(nn.Module):
             else:  # canonical
                 self._r_canonical = _phys_cfg["dissipation_cls"](damping, drag)
             self._r_nuis = (
-                LearnedDissipationBlock(n_nuis, latent_dim, state_dep_r)
+                LearnedDissipationBlock(n_nuis, latent_dim, state_dep_r, periodic_q)
                 if n_nuis > 0 and r_source != "canonical"
                 else None
             )

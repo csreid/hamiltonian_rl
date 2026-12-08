@@ -1,0 +1,240 @@
+"""Data-generation environments for the generic two-stage experiment.
+
+``experiments/two_stage.py`` (pixels -> contrastive position chart -> finite-
+difference velocity -> port-Hamiltonian dynamics) talks to an environment only
+through ``TwoStageEnv``. To run the pipeline on a new system, subclass it,
+fill in the methods, and add the class to ``ENVS``.
+
+Conventions:
+  states   (T+1, 2·q_dim) float32 — q in the first q_dim columns, then whatever
+           the env's own momentum-like coordinates are (``velocity`` turns a
+           state into the true q̇, which is what finite differences estimate)
+  actions  (T, control_dim) float32
+  frames   (N, 3, H, W) float in [0, 1], rendered from positions alone
+
+``periodic`` marks which position coordinates are angles (period 2π). The
+experiment only uses how many there are, to give the chart one circle per
+angle, and evaluates the circles against the true angles. Angles in the
+states may be unwrapped (continuous in time); ``render`` and
+``sample_positions`` must accept any real angle.
+"""
+
+from __future__ import annotations
+
+from dataclasses import asdict, dataclass
+from typing import ClassVar
+
+import numpy as np
+import torch
+
+from data.pendulum import _DRAG_COEFF as _PEND_DRAG
+from data.pendulum import _DT as _PEND_DT
+from data.pendulum import H_true as _pend_H_true
+from data.pendulum import PendulumPixelEnv
+from data.pendulum import collect_state_data as _pend_collect
+from data.point_mass import _DRAG_COEFF as _PM_DRAG
+from data.point_mass import _DT as _PM_DT
+from data.point_mass import _K_WALL as _PM_K_WALL
+from data.point_mass import _L_WALL as _PM_L_WALL
+from data.point_mass import _U_MAX as _PM_U_MAX
+from data.point_mass import _random_seeds as _pm_random_seeds
+from data.point_mass import analytic_point_mass_step
+
+
+@dataclass
+class TwoStageEnv:
+    """Interface the two-stage experiment needs. Dataclass fields are the env's
+    tunable parameters (set from the CLI with ``--env-kw``)."""
+
+    # Fixed facts about the system (ClassVars, so --env-kw cannot change them).
+    name: ClassVar[str]
+    q_dim: ClassVar[int]
+    control_dim: ClassVar[int]
+    dt: ClassVar[float]
+    periodic: ClassVar[tuple[bool, ...]]  # per position coordinate: True for an angle
+    physics: ClassVar[str | None] = None  # key into models._PHYSICS_REGISTRY; enables canonical h/r/b sources
+    energy_names: ClassVar[tuple[str, ...]]  # one per energy_components column
+
+    def params(self) -> dict:
+        return asdict(self)
+
+    def collect(self, n_episodes: int, max_steps: int) -> list[tuple[torch.Tensor, torch.Tensor]]:
+        """Episodes of (states (T+1, 2·q_dim), actions (T, control_dim)). Uses the global RNGs."""
+        raise NotImplementedError
+
+    def render(self, q: torch.Tensor, img_size: int) -> torch.Tensor:
+        """(N, q_dim) positions -> (N, 3, H, W) float frames in [0, 1], on q's device."""
+        raise NotImplementedError
+
+    def sample_positions(self, n: int, g: torch.Generator) -> torch.Tensor:
+        """(n, q_dim) positions covering the region stage 1 should chart (jitter-pair anchors, probes)."""
+        raise NotImplementedError
+
+    def velocity(self, states: torch.Tensor) -> torch.Tensor:
+        """(..., 2·q_dim) states -> (..., q_dim) true q̇."""
+        raise NotImplementedError
+
+    def energy_components(self, states: torch.Tensor) -> np.ndarray:
+        """(T, 2·q_dim) states -> (T, k) energy terms that sum to the true energy.
+
+        Split along any energetically decoupled subsystems (e.g. per axis), since
+        theory then allows the learned H a separate scale per component."""
+        raise NotImplementedError
+
+
+# ---------------------------------------------------------------------------
+# 2-DoF point mass in a quartic-walled box (data.point_mass)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PointMassEnv(TwoStageEnv):
+    """``data.point_mass`` physics with a continuous anti-aliased torch renderer.
+
+    The renderer matches ``PointMassPixelEnv``'s scene (white background, disc
+    of radius 0.15 in colour (30, 30, 180), frame extent ±(L + margin),
+    world-up = screen-up). The pygame env draws at integer pixel centres,
+    which quantises position to 0.03 world units and puts up to ±0.3 units/s of
+    noise into finite-difference velocity at Δt = 0.05; this one is continuous
+    in q and fast enough to render contrastive pairs on the fly.
+    """
+
+    name: ClassVar[str] = "point_mass"
+    q_dim: ClassVar[int] = 2
+    control_dim: ClassVar[int] = 2
+    dt: ClassVar[float] = _PM_DT
+    periodic: ClassVar[tuple[bool, ...]] = (False, False)
+    physics: ClassVar[str | None] = "point_mass"
+    energy_names: ClassVar[tuple[str, ...]] = ("x", "y")
+
+    damping: float = 0.0
+    drag: float = _PM_DRAG
+    wall_stiffness: float = _PM_K_WALL
+    wall_L: float = _PM_L_WALL
+    u_max: float = _PM_U_MAX
+    max_speed: float = 4.0
+    pos_box: float = 2.9  # sample_positions: uniform on [-pos_box, pos_box]²
+    margin: float = 1.0
+    radius: float = 0.15
+
+    def collect(self, n_episodes, max_steps):
+        seeds = _pm_random_seeds(n_episodes, L=self.wall_L, max_speed=self.max_speed)
+        q = torch.as_tensor(seeds[:, :2].copy(), dtype=torch.float64)
+        p = torch.as_tensor(seeds[:, 2:].copy(), dtype=torch.float64)
+        U = torch.empty(n_episodes, max_steps, 2, dtype=torch.float64).uniform_(-self.u_max, self.u_max)
+        states = [torch.cat([q, p], -1)]
+        for t in range(max_steps):
+            q, p = analytic_point_mass_step(q, p, U[:, t], dt=self.dt, damping=self.damping, drag=self.drag,
+                                            k=self.wall_stiffness, L=self.wall_L, u_max=self.u_max)
+            states.append(torch.cat([q, p], -1))
+        S, A = torch.stack(states, 1).float(), U.float()
+        return [(S[i].clone(), A[i].clone()) for i in range(n_episodes)]
+
+    def render(self, q, img_size):
+        half = self.wall_L + self.margin
+        w = 2 * half / img_size
+        c = -half + (torch.arange(img_size, device=q.device, dtype=q.dtype) + 0.5) * w
+        gx = c.view(1, 1, -1)          # world x of column j
+        gy = c.flip(0).view(1, -1, 1)  # world y of row i (row 0 = top)
+        d = torch.sqrt((gx - q[:, 0].view(-1, 1, 1)) ** 2 + (gy - q[:, 1].view(-1, 1, 1)) ** 2)
+        cov = ((self.radius - d) / w + 0.5).clamp(0.0, 1.0).unsqueeze(1)  # pixel coverage of the disc
+        col = torch.tensor([30.0, 30.0, 180.0], device=q.device, dtype=q.dtype).view(1, 3, 1, 1) / 255.0
+        return 1.0 - cov * (1.0 - col)
+
+    def sample_positions(self, n, g):
+        return (torch.rand(n, 2, generator=g) * 2 - 1) * self.pos_box
+
+    def velocity(self, states):
+        return states[..., 2:]  # unit mass: p = v
+
+    def energy_components(self, states):
+        q, v = states[:, :2], states[:, 2:]
+        V = 0.25 * self.wall_stiffness * (q.abs() - self.wall_L).clamp_min(0.0) ** 4
+        return (0.5 * v**2 + V).numpy()
+
+
+# ---------------------------------------------------------------------------
+# Torque-controlled pendulum (data.pendulum), one angle
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class PendulumEnv(TwoStageEnv):
+    """``data.pendulum`` state collector (energy pumping + PD near the top, with
+    ε-random actions) and Pendulum-v1's own renderer.
+
+    Rendering goes through a table of ``render_table_size`` pre-rendered angles
+    on a uniform grid (nearest neighbour), as in ``pendulum_two_stage.py``: the
+    render doesn't depend on θ̇, gym renders at ~3.4 ms/frame, and at 8192
+    entries the quantisation (0.77 mrad) is far below a pixel at 64×64.
+    """
+
+    name: ClassVar[str] = "pendulum"
+    q_dim: ClassVar[int] = 1
+    control_dim: ClassVar[int] = 1
+    dt: ClassVar[float] = _PEND_DT
+    periodic: ClassVar[tuple[bool, ...]] = (True,)
+    physics: ClassVar[str | None] = "pendulum"
+    energy_names: ClassVar[tuple[str, ...]] = ("total",)
+
+    damping: float = 0.0
+    drag: float = _PEND_DRAG
+    epsilon: float = 0.1  # fraction of steps with a uniform random action
+    energy_k: float = 1.0
+    render_table_size: int = 8192
+
+    def __post_init__(self):
+        self._tables: dict[tuple[int, str], torch.Tensor] = {}  # not a field, so not in params()
+
+    def collect(self, n_episodes, max_steps):
+        eps = _pend_collect(n_episodes=n_episodes, epsilon=self.epsilon, max_steps=max_steps,
+                            energy_k=self.energy_k, damping=self.damping, drag=self.drag)
+        return [(s, a.unsqueeze(-1)) for s, a in eps]  # actions (T,) -> (T, 1)
+
+    def _table(self, img_size: int, device: torch.device) -> torch.Tensor:
+        key = (img_size, str(device))
+        if key not in self._tables:
+            import os
+
+            from tqdm import tqdm
+
+            os.environ.setdefault("SDL_VIDEODRIVER", "dummy")
+            os.environ.setdefault("SDL_AUDIODRIVER", "dummy")
+            cpu = next((t for (sz, _), t in self._tables.items() if sz == img_size), None)
+            if cpu is None:
+                env = PendulumPixelEnv(img_size=img_size)
+                env.reset()
+                n = self.render_table_size
+                th = -np.pi + 2 * np.pi * np.arange(n) / n
+                cpu = torch.stack([torch.from_numpy(env.set_state(float(t), 0.0))
+                                   for t in tqdm(th, desc="Rendering pendulum angle table")])
+                env.close()
+            self._tables[key] = cpu.to(device)  # uint8 (n, 3, H, W)
+        return self._tables[key]
+
+    def render(self, q, img_size):
+        table = self._table(img_size, q.device)
+        n = len(table)
+        idx = torch.round((q[:, 0] + np.pi) / (2 * np.pi / n)).long() % n
+        return table[idx].to(q.dtype) / 255.0
+
+    def sample_positions(self, n, g):
+        return (torch.rand(n, 1, generator=g) * 2 - 1) * np.pi
+
+    def velocity(self, states):
+        return states[..., 1:]
+
+    def energy_components(self, states):
+        return _pend_H_true(states[:, :1], states[:, 1:]).numpy()
+
+
+ENVS: dict[str, type[TwoStageEnv]] = {
+    PointMassEnv.name: PointMassEnv,
+    PendulumEnv.name: PendulumEnv,
+}
+
+
+def make_env(name: str, **params) -> TwoStageEnv:
+    if name not in ENVS:
+        raise ValueError(f"unknown env {name!r}; choose from {sorted(ENVS)}")
+    return ENVS[name](**params)
