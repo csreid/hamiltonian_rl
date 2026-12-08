@@ -27,6 +27,7 @@ from typing import ClassVar
 import numpy as np
 import torch
 
+from data import car as _car
 from data.pendulum import _DRAG_COEFF as _PEND_DRAG
 from data.pendulum import _DT as _PEND_DT
 from data.pendulum import H_true as _pend_H_true
@@ -228,9 +229,115 @@ class PendulumEnv(TwoStageEnv):
         return _pend_H_true(states[:, :1], states[:, 1:]).numpy()
 
 
+# ---------------------------------------------------------------------------
+# Top-down drifting car (data.car): (x, y) flat, heading θ an angle
+# ---------------------------------------------------------------------------
+
+
+def _box_coverage(lx: torch.Tensor, ly: torch.Tensor, cx: float, hx: float, hy: float, w: float) -> torch.Tensor:
+    """Anti-aliased coverage of the box |lx − cx| ≤ hx, |ly| ≤ hy (box-frame coordinates).
+
+    Uses the box's max-norm distance (exact on edges, slightly rounded at the
+    corners): coverage ≈ clamp(−sd/w + ½, 0, 1), continuous in the pose.
+    """
+    sd = torch.maximum((lx - cx).abs() - hx, ly.abs() - hy)
+    return (-sd / w + 0.5).clamp(0.0, 1.0)
+
+
+@dataclass
+class CarEnv(TwoStageEnv):
+    """``data.car``: a free planar rigid body with saturating tire forces, so it
+    can understeer, oversteer and drift. q = (x, y, θ); p = (p_x, p_y, L_z) are
+    world-frame momenta, so q̇ = (p_x/M, p_y/M, L_z/J).
+
+    Episodes: random seeds (``data.car._random_seeds``: random pose and body-
+    frame velocity, sideways included), then uniform random (throttle, steer)
+    actions, each held for ``action_hold`` steps, stepped for every episode at
+    once with ``analytic_car_step``.
+
+    Rendering: a torch renderer of ``CarPixelEnv``'s scene (white background,
+    blue 2:1 rectangle with a red stripe on its front edge so heading is
+    visible, frame extent ±(L + margin), world-up = screen-up), anti-aliased
+    and continuous in the pose. At 64×64 and draw_scale 1 the car is about
+    3×1.6 px with a half-pixel stripe, which leaves heading barely
+    resolvable, so ``draw_scale`` (default 2) enlarges the drawn car; it is
+    purely visual. ``--img-size 128`` is the other lever.
+
+    Stage 2 caveat: throttle acts along the body axis (an input matrix that
+    depends on θ) and steering enters through the tire dissipation R(q, p, a),
+    so ``HamiltonianFlowModel``'s constant B cannot represent the true control
+    path. There is no canonical car physics in the model registry either.
+    """
+
+    name: ClassVar[str] = "car"
+    q_dim: ClassVar[int] = 3
+    control_dim: ClassVar[int] = 2
+    dt: ClassVar[float] = _car._DT
+    periodic: ClassVar[tuple[bool, ...]] = (False, False, True)
+    physics: ClassVar[str | None] = None
+    energy_names: ClassVar[tuple[str, ...]] = ("x", "y", "yaw")
+
+    wall_stiffness: float = _car._K_WALL
+    wall_L: float = _car._L_WALL
+    max_speed: float = 3.0  # seed body-frame speed range (lateral is half, yaw rate ±3 rad/s)
+    action_hold: int = 1  # steps each random action is held
+    pos_box: float = 3.2  # sample_positions: (x, y) uniform on [-pos_box, pos_box]² (seeds use 0.8·L)
+    margin: float = 1.0
+    draw_scale: float = 2.0
+
+    def collect(self, n_episodes, max_steps):
+        seeds = torch.as_tensor(_car._random_seeds(n_episodes, L=self.wall_L, max_speed=self.max_speed))
+        q, p = seeds[:, :3].clone(), seeds[:, 3:].clone()
+        n_draw = -(-max_steps // self.action_hold)
+        U = torch.empty(n_episodes, n_draw, 2, dtype=torch.float64).uniform_(-1.0, 1.0)
+        U = U.repeat_interleave(self.action_hold, dim=1)[:, :max_steps]
+        states = [torch.cat([q, p], -1)]
+        for t in range(max_steps):
+            q, p = _car.analytic_car_step(q, p, U[:, t], k=self.wall_stiffness, L=self.wall_L)
+            states.append(torch.cat([q, p], -1))
+        S, A = torch.stack(states, 1).float(), U.float()
+        return [(S[i].clone(), A[i].clone()) for i in range(n_episodes)]
+
+    def render(self, q, img_size):
+        half = self.wall_L + self.margin
+        w = 2 * half / img_size
+        c = -half + (torch.arange(img_size, device=q.device, dtype=q.dtype) + 0.5) * w
+        gx = c.view(1, 1, -1)          # world x of column j
+        gy = c.flip(0).view(1, -1, 1)  # world y of row i (row 0 = top)
+        dx, dy = gx - q[:, 0].view(-1, 1, 1), gy - q[:, 1].view(-1, 1, 1)
+        cth, sth = torch.cos(q[:, 2]).view(-1, 1, 1), torch.sin(q[:, 2]).view(-1, 1, 1)
+        lx, ly = cth * dx + sth * dy, -sth * dx + cth * dy  # pixel centre in the car frame
+        hl = 0.5 * _car.CAR_LENGTH * self.draw_scale
+        hw = 0.5 * _car.CAR_WIDTH * self.draw_scale
+        f = 0.3 * hl  # front stripe depth, as in CarPixelEnv
+        body = _box_coverage(lx, ly, 0.0, hl, hw, w).unsqueeze(1)
+        stripe = _box_coverage(lx, ly, hl - f / 2, f / 2, hw, w).unsqueeze(1)
+        blue = torch.tensor([30.0, 30.0, 180.0], device=q.device, dtype=q.dtype).view(1, 3, 1, 1) / 255.0
+        red = torch.tensor([200.0, 40.0, 40.0], device=q.device, dtype=q.dtype).view(1, 3, 1, 1) / 255.0
+        img = 1.0 - body * (1.0 - blue)
+        return img * (1.0 - stripe) + red * stripe
+
+    def sample_positions(self, n, g):
+        xy = (torch.rand(n, 2, generator=g) * 2 - 1) * self.pos_box
+        th = (torch.rand(n, 1, generator=g) * 2 - 1) * np.pi
+        return torch.cat([xy, th], -1)
+
+    def velocity(self, states):
+        inv_m = torch.tensor([1.0 / _car.M, 1.0 / _car.M, 1.0 / _car.J], dtype=states.dtype, device=states.device)
+        return states[..., 3:] * inv_m
+
+    def energy_components(self, states):
+        xy, p = states[:, :2], states[:, 3:]
+        V = 0.25 * self.wall_stiffness * (xy.abs() - self.wall_L).clamp_min(0.0) ** 4
+        T_lin = 0.5 * p[:, :2] ** 2 / _car.M
+        T_yaw = 0.5 * p[:, 2:] ** 2 / _car.J
+        return torch.cat([T_lin + V, T_yaw], -1).numpy()
+
+
 ENVS: dict[str, type[TwoStageEnv]] = {
     PointMassEnv.name: PointMassEnv,
     PendulumEnv.name: PendulumEnv,
+    CarEnv.name: CarEnv,
 }
 
 

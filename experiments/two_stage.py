@@ -63,6 +63,7 @@ Environment parameters go in ``--env-kw`` as a YAML mapping, e.g.
 Run (workstation):
     just run experiments/two_stage.py --env point_mass --state-source encoded
     just run experiments/two_stage.py --env pendulum --state-source encoded
+    just run experiments/two_stage.py --env car --state-source encoded --pair-mode temporal
 """
 
 from __future__ import annotations
@@ -418,6 +419,24 @@ def chart_figure(env: TwoStageEnv, layout: ChartLayout, model_eps, truth, rep) -
 
 
 @torch.no_grad()
+def frames_figure(env: TwoStageEnv, episodes, kw, n: int = 8) -> plt.Figure:
+    """What the encoder sees: n evenly spaced frames from the first episode, plus
+    one frame from each of n other episodes (clean renders, true positions)."""
+    d = env.q_dim
+    s0 = episodes[0][0]
+    q = torch.cat([s0[torch.linspace(0, len(s0) - 1, n).long(), :d],
+                   torch.stack([episodes[i % len(episodes)][0][0, :d] for i in range(1, n + 1)])])
+    x = env.render(q, kw["img_size"]).clamp(0, 1).permute(0, 2, 3, 1).cpu().numpy()
+    fig, ax = plt.subplots(2, n, figsize=(1.6 * n, 3.6))
+    for a, img, qi in zip(ax.ravel(), x, q.numpy()):
+        a.imshow(img)
+        a.set_title(" ".join(f"{v:.2f}" for v in qi), fontsize=6)
+        a.axis("off")
+    fig.tight_layout()
+    return fig
+
+
+@torch.no_grad()
 def rollout_loss(model, eps, d, circ_mask, device) -> float:
     model.eval()
     S = torch.stack([s for s, _ in eps]).to(device)
@@ -511,6 +530,11 @@ def main(**kw):
     train_raw = env.collect(kw["n_episodes"], kw["max_steps"])
     val_raw = env.collect(kw["n_val_episodes"], kw["max_steps"])
     print(f"  Collected {len(train_raw)} train / {len(val_raw)} val episodes ({kw['max_steps']} steps each).")
+    if kw["state_source"] == "encoded":
+        fig = frames_figure(env, val_raw, kw)
+        writer.add_figure("data/frames", fig, 0)
+        fig.savefig(run_dir / "frames.png", dpi=110)
+        plt.close(fig)
 
     # ---- Stage 1 ----
     enc = None
