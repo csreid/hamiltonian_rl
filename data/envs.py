@@ -28,6 +28,7 @@ import numpy as np
 import torch
 
 from data import car as _car
+from data import drone as _drone
 from data.pendulum import _DRAG_COEFF as _PEND_DRAG
 from data.pendulum import _DT as _PEND_DT
 from data.pendulum import H_true as _pend_H_true
@@ -334,10 +335,86 @@ class CarEnv(TwoStageEnv):
         return torch.cat([T_lin + V, T_yaw], -1).numpy()
 
 
+# ---------------------------------------------------------------------------
+# Quadrotor with an onboard camera (data.drone): (x, y, z, roll, pitch) flat,
+# yaw an angle; MuJoCo renders the FPV view of a textured room
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class DroneEnv(TwoStageEnv):
+    """``data.drone``: analytic SE(3) rigid-body quadrotor, egocentric camera.
+
+    q = (x, y, z, roll, pitch, yaw) (ZYX Euler; yaw unwrapped in the states);
+    the momentum columns are (P_world, Π_body), and ``velocity`` maps them to
+    the true q̇ through the Euler-rate kinematics. Roll and pitch are treated
+    as flat coordinates because the collector's cascaded controller keeps tilt
+    under ``tilt_max`` (plus noise overshoot), far from gimbal lock.
+
+    Frames are the onboard ``fpv`` camera, so position must be inferred from
+    the scene (distinct walls, wall/floor landmarks). Rendering is a CPU loop
+    over MuJoCo offscreen renders (~500 frames/s at 64 px), much slower than
+    the torch renderers of the other envs.
+
+    Stage 2 caveat: thrust acts along body z (input matrix depends on q), so
+    ``HamiltonianFlowModel``'s constant B cannot represent the control path;
+    there is no canonical drone physics in the model registry.
+    """
+
+    name: ClassVar[str] = "drone"
+    q_dim: ClassVar[int] = 6
+    control_dim: ClassVar[int] = 4
+    dt: ClassVar[float] = _drone._DT
+    periodic: ClassVar[tuple[bool, ...]] = (False, False, False, False, False, True)
+    physics: ClassVar[str | None] = None
+    energy_names: ClassVar[tuple[str, ...]] = ("x", "y", "z", "rot")
+
+    c_lin: float = _drone.C_LIN
+    c_rot: float = _drone.C_ROT
+    wall_stiffness: float = _drone._K_WALL
+    wall_L: float = _drone._L_WALL
+    tilt_max: float = 0.5  # controller's commanded tilt limit (rad)
+    hold: int = 20  # steps per random waypoint
+    noise: float = 0.15  # Gaussian action noise
+    epsilon: float = 0.05  # fraction of uniform-random actions
+    pos_box: float = 4.0  # sample_positions: (x, y) uniform on [-pos_box, pos_box]²
+
+    def __post_init__(self):
+        self._renderers: dict[int, _drone.DroneRenderer] = {}
+
+    def collect(self, n_episodes, max_steps):
+        S, A = _drone.collect_controlled_rollouts(
+            n_episodes, max_steps, tilt_max=self.tilt_max, hold=self.hold, noise=self.noise,
+            epsilon=self.epsilon, c_lin=self.c_lin, c_rot=self.c_rot, k=self.wall_stiffness, L=self.wall_L)
+        return [(S[i].clone(), A[i].clone()) for i in range(n_episodes)]
+
+    def render(self, q, img_size):
+        if img_size not in self._renderers:
+            self._renderers[img_size] = _drone.DroneRenderer(img_size)
+        imgs = self._renderers[img_size].render(q.detach().cpu().double().numpy(), "fpv")
+        return torch.from_numpy(imgs).permute(0, 3, 1, 2).to(device=q.device, dtype=q.dtype) / 255.0
+
+    def sample_positions(self, n, g):
+        u = torch.rand(n, 6, generator=g) * 2 - 1
+        xy = u[:, :2] * self.pos_box
+        z = _drone._Z_LO + (u[:, 2:3] + 1) / 2 * (_drone._Z_HI - _drone._Z_LO)
+        tilt = u[:, 3:5] * self.tilt_max
+        yaw = u[:, 5:] * np.pi
+        return torch.cat([xy, z, tilt, yaw], -1)
+
+    def velocity(self, states):
+        return _drone.state_velocity(states)
+
+    def energy_components(self, states):
+        s = states.double()
+        return _drone.H_components(s[:, :3], s[:, 6:9], s[:, 9:], self.wall_stiffness, self.wall_L).numpy()
+
+
 ENVS: dict[str, type[TwoStageEnv]] = {
     PointMassEnv.name: PointMassEnv,
     PendulumEnv.name: PendulumEnv,
     CarEnv.name: CarEnv,
+    DroneEnv.name: DroneEnv,
 }
 
 

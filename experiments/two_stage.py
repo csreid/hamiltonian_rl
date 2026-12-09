@@ -135,13 +135,24 @@ class ChartLayout:
         self.circ = [i for i, c in enumerate(periodic) if c]
         self.width = len(self.flat) + 2 * len(self.circ)
 
-    def embedding(self, z: torch.Tensor, radius: float | torch.Tensor) -> torch.Tensor:
-        """Point in R^n_flat × (radius·S¹)^n_circ that InfoNCE compares."""
+    def embedding(self, z: torch.Tensor, radius: float | torch.Tensor,
+                  flat_rms: torch.Tensor | None = None, flat_scale: float = 1.0) -> torch.Tensor:
+        """Point in R^n_flat × (radius·S¹)^n_circ that InfoNCE compares.
+
+        flat_rms (see ``flat_spread``): divide the flat part by it and multiply
+        by flat_scale, which fixes the flat part's scale instead of leaving it free.
+        """
         nf = len(self.flat)
+        zf = z[:, :nf] if flat_rms is None else z[:, :nf] / flat_rms * flat_scale
         if not self.circ:
-            return z
+            return zf
         u = F.normalize(z[:, nf:].reshape(len(z), -1, 2), dim=-1) * radius
-        return torch.cat([z[:, :nf], u.reshape(len(z), -1)], dim=-1)
+        return torch.cat([zf, u.reshape(len(z), -1)], dim=-1)
+
+    def flat_spread(self, *zs: torch.Tensor) -> torch.Tensor:
+        """RMS per-coordinate deviation of the flat outputs over all given batches."""
+        zf = torch.cat([z[:, : len(self.flat)] for z in zs])
+        return (zf - zf.mean(0)).pow(2).mean().sqrt().clamp_min(1e-6)
 
     def positions(self, z: torch.Tensor) -> torch.Tensor:
         """(B, width) encoder outputs -> (B, q_dim) chart coordinates (angles in (−π, π])."""
@@ -172,6 +183,7 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     opt = torch.optim.AdamW(enc.parameters(), lr=kw["enc_lr"])
     Q = torch.stack([s[:, :d] for s, _ in train_episodes])  # (N, T+1, d)
     bs, k = kw["enc_batch_size"], kw["temporal_k"]
+    k_max = max(k, kw["temporal_k_max"] or k)
     sigma = torch.tensor([kw["sigma_angle"] if c else kw["sigma"] for c in env.periodic])
     # One shared circle radius, learned unless --circle-radius fixes it. Not weight-decayed.
     log_radius = torch.nn.Parameter(torch.tensor(float(np.log(kw["circle_radius"] or 1.0)), dtype=torch.float32, device=dev),
@@ -197,11 +209,14 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 qb = qa + sigma * torch.randn(bs, d, generator=g)
             else:
                 r = torch.randint(Q.shape[0], (bs,), generator=g)
-                t = torch.randint(Q.shape[1] - k, (bs,), generator=g)
-                qa, qb = Q[r, t], Q[r, t + k]
+                t = torch.randint(Q.shape[1] - k_max, (bs,), generator=g)
+                kk = torch.randint(k, k_max + 1, (bs,), generator=g)  # = k when --temporal-k-max is unset
+                qa, qb = Q[r, t], Q[r, t + kk]
             radius = log_radius.exp()
-            za = layout.embedding(enc(render_obs(env, qa.to(dev), kw)), radius)
-            zb = layout.embedding(enc(render_obs(env, qb.to(dev), kw)), radius)
+            ya, yb = enc(render_obs(env, qa.to(dev), kw)), enc(render_obs(env, qb.to(dev), kw))
+            rms = layout.flat_spread(ya, yb) if kw["flat_norm"] and layout.flat else None
+            za = layout.embedding(ya, radius, rms, kw["flat_scale"])
+            zb = layout.embedding(yb, radius, rms, kw["flat_scale"])
             loss = gaussian_info_nce(za, zb, kw["tau"])
             opt.zero_grad()
             loss.backward()
@@ -238,17 +253,37 @@ def probe_chart(env: TwoStageEnv, layout: ChartLayout, enc, kw, dev) -> dict:
 
     Flat part: affine fit on a sample of positions. Each angle: walk it once
     around at 8 fixed settings of the other coordinates (clean frames).
+
+    Entanglement (both kinds of coordinate present): flat_angle_leak is the
+    gain in the flat part's affine R² when the angles (as cos, sin) are added
+    as regressors (0 for a good chart); circle_r2_q<j> is the R² of
+    (cos φ, sin φ) as a linear function of (cos θ, sin θ) (1 for a good chart),
+    and circle_pos_leak_q<j> the R² of (cos φ, sin φ) from the flat
+    coordinates (0 for a good chart).
     """
     g = torch.Generator().manual_seed(12345)
     rep = {}
-    if layout.flat:
-        f = layout.flat
-        q = env.sample_positions(4096, g)
-        qh = encode_positions(env, layout, enc, q, kw, dev)
-        A, _, r2, _ = affine_fit(q[:, f].numpy(), qh[:, f].numpy())
+    f, c = layout.flat, layout.circ
+    q = env.sample_positions(4096, g)
+    qh = encode_positions(env, layout, enc, q, kw, dev)
+    qn, qhn = q.numpy(), qh.numpy()
+    if f:
+        A, _, r2, _ = affine_fit(qn[:, f], qhn[:, f])
         sv = np.linalg.svd(A, compute_uv=False)
         rep.update({"stage1/probe_affine_r2": r2, "stage1/probe_sv_ratio": float(sv[-1] / sv[0]),
                     "stage1/probe_scale": float(np.prod(sv) ** (1.0 / len(f)))})
+        if c:  # how much of the flat chart is explained once the angles are allowed in too
+            ang = np.concatenate([np.cos(qn[:, c]), np.sin(qn[:, c])], 1)
+            _, _, r2_all, _ = affine_fit(np.concatenate([qn[:, f], ang], 1), qhn[:, f])
+            rep["stage1/flat_angle_leak"] = r2_all - r2
+    for j in c:
+        # Good chart: (cos φ, sin φ) is exactly linear in (cos θ, sin θ) (rotation/reflection).
+        circ = np.stack([np.cos(qhn[:, j]), np.sin(qhn[:, j])], 1)
+        _, _, r2_ang, _ = affine_fit(np.stack([np.cos(qn[:, j]), np.sin(qn[:, j])], 1), circ)
+        rep[f"stage1/circle_r2_q{j}"] = r2_ang
+        if f:  # ...and carries no position
+            _, _, r2_pos, _ = affine_fit(qn[:, f], circ)
+            rep[f"stage1/circle_pos_leak_q{j}"] = r2_pos
     n_walk = 512
     base = env.sample_positions(8, g)
     walk = torch.linspace(-np.pi, np.pi, n_walk + 1)[:-1]
@@ -476,6 +511,13 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
               help="Fix the radius of each angle's circle in the InfoNCE embedding [default: learned]. "
                    "For Gaussian angle jitter of std s, the matched value is sqrt(tau/2)/s.")
 @click.option("--temporal-k", type=int, default=1, show_default=True)
+@click.option("--temporal-k-max", type=int, default=None,
+              help="temporal: draw each pair's offset uniformly from [temporal-k, temporal-k-max] "
+                   "[default: always temporal-k]")
+@click.option("--flat-norm/--no-flat-norm", default=False, show_default=True,
+              help="Standardise the flat outputs by their batch RMS before the loss (fixes the flat scale)")
+@click.option("--flat-scale", type=float, default=3.0, show_default=True,
+              help="--flat-norm: flat coordinates' RMS in the InfoNCE embedding")
 @click.option("--tau", type=float, default=1.0, show_default=True)
 @click.option("--pixel-noise", type=float, default=0.0, show_default=True)
 @click.option("--img-size", type=int, default=64, show_default=True)
