@@ -306,9 +306,64 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
         x = frames[idx.to(dev)].float() / 255.0
         return x + kw["pixel_noise"] * torch.randn_like(x) if kw["pixel_noise"] > 0 else x
 
+    # Same-position hard negatives for the angles (see hard_negative_loss). Jitter: true positions,
+    # like jitter pairs themselves. Temporal: nearest training frames in the current flat chart
+    # (other episodes only) -- no ground truth.
+    coord_mode = kw["hard_mode"] == "coord"
+    if coord_mode and kw["hard_negatives"] and kw["pair_mode"] != "jitter":
+        raise click.UsageError("--hard-mode coord is only implemented for --pair-mode jitter")
+    n_hard = kw["hard_negatives"] if coord_mode or (layout.circ and layout.flat) else 0
+    n_anchor = min(bs, kw["hard_anchors"])
+    flat_cols = torch.tensor(layout.flat)
+    circ_cols = torch.tensor(layout.circ)
+
+    def jitter_negatives(qa_: torch.Tensor, m: int) -> torch.Tensor:
+        """(A, d) true anchor positions -> (A, m, d) hard-negative positions (jitter mode)."""
+        A = len(qa_)
+        if coord_mode:
+            # Anchor + the positives' own jitter on every coordinate, then one coordinate
+            # (uniform choice) redrawn from the position distribution.
+            qn_ = qa_[:, None] + sigma * torch.randn(A, m, d, generator=g)
+            fresh = env.sample_positions(A * m, g).reshape(A, m, d)
+            redraw = F.one_hot(torch.randint(d, (A, m), generator=g), d).bool()
+            return torch.where(redraw, fresh, qn_)
+        # Same position (up to jitter), random angles.
+        qn_ = qa_[:, None].repeat(1, m, 1)
+        qn_[..., flat_cols] += sigma[flat_cols] * torch.randn(A, m, len(flat_cols), generator=g)
+        qn_[..., circ_cols] = (torch.rand(A, m, len(circ_cols), generator=g) * 2 - 1) * np.pi
+        return qn_
+
+    # Jitter pool: render a fixed set of anchors, their jittered positives and hard negatives once
+    # (uint8 on ``dev``), then train from it at GPU speed instead of rendering every step.
+    use_pool = kw["pair_mode"] == "jitter" and kw["jitter_pool"] > 0
+    img_shape = (3, kw["img_size"], kw["img_size"])
+
+    def render_u8(q: torch.Tensor, what: str) -> torch.Tensor:
+        with torch.no_grad():
+            return torch.cat([(env.render(c.to(dev), kw["img_size"]).clamp(0, 1) * 255).round().to(torch.uint8)
+                              for c in tqdm(q.split(2048), desc=f"Pool: rendering {what}", dynamic_ncols=True)])
+
+    def from_u8(x: torch.Tensor) -> torch.Tensor:
+        x = x.float() / 255.0
+        return x + kw["pixel_noise"] * torch.randn_like(x) if kw["pixel_noise"] > 0 else x
+
+    if use_pool:
+        n_pool, n_pos = kw["jitter_pool"], kw["pool_positives"]
+        if n_pool < bs:
+            raise click.UsageError("--jitter-pool must be at least --enc-batch-size")
+        PA = env.sample_positions(n_pool, g)
+        PB = PA[:, None] + sigma * torch.randn(n_pool, n_pos, d, generator=g)
+        pool_a = render_u8(PA, "anchors")
+        pool_b = render_u8(PB.reshape(-1, d), "positives").reshape(n_pool, n_pos, *img_shape)
+        if n_hard:
+            pool_n = render_u8(jitter_negatives(PA, n_hard).reshape(-1, d), "hard negatives")
+            pool_n = pool_n.reshape(n_pool, n_hard, *img_shape)
+
     # Input centering: mean frame over the positions stage 1 will see.
     with torch.no_grad():
-        if kw["pair_mode"] == "temporal":
+        if use_pool:
+            enc.x_mean.copy_(pool_a[:8192].float().mean(0) / 255.0)
+        elif kw["pair_mode"] == "temporal":
             sample_idx = torch.randint(len(Qf), (8192,), generator=g)
             enc.x_mean.copy_(torch.cat([frames_at(c) for c in sample_idx.split(2048)]).mean(0))
         else:
@@ -322,16 +377,6 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
         queue = torch.zeros(kw["queue_size"], layout.width, device=dev)
         q_ptr, q_fill = 0, 0
 
-    # Same-position hard negatives for the angles (see hard_negative_loss). Jitter: true positions,
-    # like jitter pairs themselves. Temporal: nearest training frames in the current flat chart
-    # (other episodes only) -- no ground truth.
-    coord_mode = kw["hard_mode"] == "coord"
-    if coord_mode and kw["hard_negatives"] and kw["pair_mode"] != "jitter":
-        raise click.UsageError("--hard-mode coord is only implemented for --pair-mode jitter")
-    n_hard = kw["hard_negatives"] if coord_mode or (layout.circ and layout.flat) else 0
-    n_anchor = min(bs, kw["hard_anchors"])
-    flat_cols = torch.tensor(layout.flat)
-    circ_cols = torch.tensor(layout.circ)
     ep_id = torch.arange(Q.shape[0], device=dev).repeat_interleave(Q.shape[1])
 
     for ep in tqdm(range(kw["enc_epochs"]), desc="Stage 1 (encoder)", dynamic_ncols=True):
@@ -341,7 +386,11 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
         enc.train()
         tot, tot_hard = 0.0, 0.0
         for _ in range(kw["enc_steps_per_epoch"]):
-            if kw["pair_mode"] == "jitter":
+            if use_pool:
+                pidx = torch.randperm(n_pool, generator=g)[:bs].to(dev)  # distinct anchors: no false negatives
+                xa = from_u8(pool_a[pidx])
+                xb = from_u8(pool_b[pidx, torch.randint(n_pos, (bs,), generator=g).to(dev)])
+            elif kw["pair_mode"] == "jitter":
                 qa = env.sample_positions(bs, g)
                 qb = qa + sigma * torch.randn(bs, d, generator=g)
                 xa, xb = render_obs(env, qa.to(dev), kw), render_obs(env, qb.to(dev), kw)
@@ -354,18 +403,11 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 if vel_comp:
                     xp = frames_at(ia - 1)
             if hard_on:
-                if coord_mode:
-                    # Anchor + the positives' own jitter on every coordinate, then one coordinate
-                    # (uniform choice) redrawn from the position distribution.
-                    qn = qa[:n_anchor, None] + sigma * torch.randn(n_anchor, n_hard, d, generator=g)
-                    fresh = env.sample_positions(n_anchor * n_hard, g).reshape(n_anchor, n_hard, d)
-                    which = torch.randint(d, (n_anchor, n_hard), generator=g)
-                    redraw = torch.nn.functional.one_hot(which, d).bool()
-                    qn = torch.where(redraw, fresh, qn)
+                qn = None
+                if use_pool:
+                    xn = from_u8(pool_n[pidx[:n_anchor]].reshape(-1, *img_shape))
                 elif kw["pair_mode"] == "jitter":
-                    qn = qa[:n_anchor, None].repeat(1, n_hard, 1)
-                    qn[..., flat_cols] += sigma[flat_cols] * torch.randn(n_anchor, n_hard, len(flat_cols), generator=g)
-                    qn[..., circ_cols] = (torch.rand(n_anchor, n_hard, len(circ_cols), generator=g) * 2 - 1) * np.pi
+                    qn = jitter_negatives(qa[:n_anchor], n_hard)
                 else:
                     a_idx = ia[:n_anchor].to(dev)
                     dist = torch.cdist(cache[a_idx], cache)
@@ -378,7 +420,6 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                     dist[ep_id[None] == ep_id[a_idx][:, None]] = float("inf")
                     pool = dist.topk(kw["hard_pool"], largest=False).indices        # (A, pool)
                     pick = torch.randint(kw["hard_pool"], (n_anchor, n_hard), generator=g).to(dev)
-                    qn = None
                     xn = frames_at(pool.gather(1, pick).reshape(-1))
                 if qn is not None:
                     xn = render_obs(env, qn.reshape(-1, d).to(dev), kw)
@@ -760,6 +801,11 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
 @click.option("--frame-cache/--no-frame-cache", default=True, show_default=True,
               help="temporal: render every training position once up front (uint8 on the training "
                    "device) instead of re-rendering each step; needed for slow renderers (drone)")
+@click.option("--jitter-pool", type=int, default=0, show_default=True,
+              help="jitter: pre-render this many anchors with their positives and hard negatives once "
+                   "(uint8 on the training device) and train from that pool; 0 = render every step")
+@click.option("--pool-positives", type=int, default=2, show_default=True,
+              help="--jitter-pool: jittered positives rendered per anchor")
 @click.option("--queue-size", type=int, default=0, show_default=True,
               help="Extra negatives: a queue of this many recent keys from an EMA copy of the encoder "
                    "(MoCo); 0 = in-batch negatives only")
