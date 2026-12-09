@@ -278,7 +278,8 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     ep_id = torch.arange(Q.shape[0], device=dev).repeat_interleave(Q.shape[1])
 
     for ep in tqdm(range(kw["enc_epochs"]), desc="Stage 1 (encoder)", dynamic_ncols=True):
-        if n_hard and kw["pair_mode"] == "temporal":
+        hard_on = n_hard and ep >= kw["hard_start_epoch"]
+        if hard_on and kw["pair_mode"] == "temporal":
             cache = chart_flat_cache(env, layout, enc, Q, kw, dev)
         enc.train()
         tot, tot_hard = 0.0, 0.0
@@ -291,7 +292,7 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 t = torch.randint(Q.shape[1] - k_max, (bs,), generator=g)
                 kk = torch.randint(k, k_max + 1, (bs,), generator=g)  # = k when --temporal-k-max is unset
                 qa, qb = Q[r, t], Q[r, t + kk]
-            if n_hard:
+            if hard_on:
                 if kw["pair_mode"] == "jitter":
                     qn = qa[:n_anchor, None].repeat(1, n_hard, 1)
                     qn[..., flat_cols] += sigma[flat_cols] * torch.randn(n_anchor, n_hard, len(flat_cols), generator=g)
@@ -299,6 +300,12 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 else:
                     a_idx = (r[:n_anchor] * Q.shape[1] + t[:n_anchor]).to(dev)
                     dist = torch.cdist(cache[a_idx], cache)
+                    if kw["hard_match"] == "ring":
+                        # Negatives as far from the anchor (in the chart) as its positive is, so
+                        # nearness in position can't single the positive out; only the angle can.
+                        b_idx = (r[:n_anchor] * Q.shape[1] + t[:n_anchor] + kk[:n_anchor]).to(dev)
+                        d_pos = (cache[a_idx] - cache[b_idx]).norm(dim=-1, keepdim=True)
+                        dist = (dist - d_pos).abs()
                     dist[ep_id[None] == ep_id[a_idx][:, None]] = float("inf")
                     pool = dist.topk(kw["hard_pool"], largest=False).indices        # (A, pool)
                     pick = torch.randint(kw["hard_pool"], (n_anchor, n_hard), generator=g).to(dev)
@@ -323,7 +330,7 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 old = queue[:q_fill] * scale
                 loss = 0.5 * (queue_info_nce(za, torch.cat([kb * scale, old]), kw["tau"])
                               + queue_info_nce(zb, torch.cat([ka * scale, old]), kw["tau"]))
-            if n_hard:
+            if hard_on:
                 yn = enc(xn).reshape(n_anchor, n_hard, -1)
                 hard = hard_negative_loss(layout, ya[:n_anchor], yb[:n_anchor], yn, radius.detach(), kw["tau"])
                 loss = loss + kw["hard_weight"] * hard
@@ -641,6 +648,12 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
               help="Angles: m same-position negatives per anchor in an extra circle-only InfoNCE term "
                    "(jitter: true positions with random angles; temporal: nearest frames of other "
                    "episodes in the current flat chart). 0 = off")
+@click.option("--hard-start-epoch", type=int, default=0, show_default=True,
+              help="--hard-negatives: switch the extra term on at this epoch (temporal: lets the "
+                   "flat chart it mines neighbours from form first)")
+@click.option("--hard-match", type=click.Choice(["ring", "nearest"]), default="ring", show_default=True,
+              help="--hard-negatives, temporal: ring = frames whose chart distance to the anchor matches "
+                   "the positive's (position can't separate them); nearest = nearest frames")
 @click.option("--hard-anchors", type=int, default=64, show_default=True,
               help="--hard-negatives: anchors per step that get the extra term")
 @click.option("--hard-pool", type=int, default=64, show_default=True,
