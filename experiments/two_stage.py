@@ -203,6 +203,35 @@ def queue_info_nce(q: torch.Tensor, keys: torch.Tensor, tau: float) -> torch.Ten
     return F.cross_entropy(logits, torch.arange(len(q), device=q.device))
 
 
+def circle_part(layout: ChartLayout, z: torch.Tensor, radius) -> torch.Tensor:
+    """(..., width) encoder outputs -> (..., 2·n_circ) circle embedding at ``radius``."""
+    u = F.normalize(z[..., len(layout.flat):].reshape(*z.shape[:-1], -1, 2), dim=-1) * radius
+    return u.reshape(*z.shape[:-1], -1)
+
+
+def hard_negative_loss(layout, ya, yb, yn, radius, tau) -> torch.Tensor:
+    """Circle-only InfoNCE: anchor i against its positive and its own m same-position negatives.
+
+    ya, yb: (A, width); yn: (A, m, width), all with gradient. Distances use only the circle
+    embedding, and the negatives share the anchor's flat position, so the only way to pick
+    the positive is the angle: the circle is pushed to encode it and away from position.
+    """
+    ua, ub, un = circle_part(layout, ya, radius), circle_part(layout, yb, radius), circle_part(layout, yn, radius)
+    cand = torch.cat([ub[:, None], un], 1)                       # (A, 1 + m, 2·n_circ)
+    logits = -(ua[:, None] - cand).pow(2).sum(-1) / tau
+    return F.cross_entropy(logits, torch.zeros(len(ua), dtype=torch.long, device=ua.device))
+
+
+@torch.no_grad()
+def chart_flat_cache(env, layout, enc, Q: torch.Tensor, kw, dev) -> torch.Tensor:
+    """Current flat chart coordinates of every training frame: (N·(T+1), n_flat) on ``dev``."""
+    enc.eval()
+    flat = Q.reshape(-1, Q.shape[-1])
+    out = torch.cat([enc(render_obs(env, c.to(dev), kw))[:, : len(layout.flat)] for c in flat.split(4096)])
+    enc.train()
+    return out
+
+
 def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev, writer) -> FrameEncoder:
     g = torch.Generator().manual_seed(kw["seed"])
     d = env.q_dim
@@ -239,9 +268,20 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
         queue = torch.zeros(kw["queue_size"], layout.width, device=dev)
         q_ptr, q_fill = 0, 0
 
+    # Same-position hard negatives for the angles (see hard_negative_loss). Jitter: true positions,
+    # like jitter pairs themselves. Temporal: nearest training frames in the current flat chart
+    # (other episodes only) -- no ground truth.
+    n_hard = kw["hard_negatives"] if layout.circ and layout.flat else 0
+    n_anchor = min(bs, kw["hard_anchors"])
+    flat_cols = torch.tensor(layout.flat)
+    circ_cols = torch.tensor(layout.circ)
+    ep_id = torch.arange(Q.shape[0], device=dev).repeat_interleave(Q.shape[1])
+
     for ep in tqdm(range(kw["enc_epochs"]), desc="Stage 1 (encoder)", dynamic_ncols=True):
+        if n_hard and kw["pair_mode"] == "temporal":
+            cache = chart_flat_cache(env, layout, enc, Q, kw, dev)
         enc.train()
-        tot = 0.0
+        tot, tot_hard = 0.0, 0.0
         for _ in range(kw["enc_steps_per_epoch"]):
             if kw["pair_mode"] == "jitter":
                 qa = env.sample_positions(bs, g)
@@ -251,6 +291,19 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 t = torch.randint(Q.shape[1] - k_max, (bs,), generator=g)
                 kk = torch.randint(k, k_max + 1, (bs,), generator=g)  # = k when --temporal-k-max is unset
                 qa, qb = Q[r, t], Q[r, t + kk]
+            if n_hard:
+                if kw["pair_mode"] == "jitter":
+                    qn = qa[:n_anchor, None].repeat(1, n_hard, 1)
+                    qn[..., flat_cols] += sigma[flat_cols] * torch.randn(n_anchor, n_hard, len(flat_cols), generator=g)
+                    qn[..., circ_cols] = (torch.rand(n_anchor, n_hard, len(circ_cols), generator=g) * 2 - 1) * np.pi
+                else:
+                    a_idx = (r[:n_anchor] * Q.shape[1] + t[:n_anchor]).to(dev)
+                    dist = torch.cdist(cache[a_idx], cache)
+                    dist[ep_id[None] == ep_id[a_idx][:, None]] = float("inf")
+                    pool = dist.topk(kw["hard_pool"], largest=False).indices        # (A, pool)
+                    pick = torch.randint(kw["hard_pool"], (n_anchor, n_hard), generator=g).to(dev)
+                    qn = Q.reshape(-1, d)[pool.gather(1, pick).cpu()]
+                xn = render_obs(env, qn.reshape(-1, d).to(dev), kw)
             radius = log_radius.exp()
             xa, xb = render_obs(env, qa.to(dev), kw), render_obs(env, qb.to(dev), kw)
             ya, yb = enc(xa), enc(xb)
@@ -270,6 +323,11 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 old = queue[:q_fill] * scale
                 loss = 0.5 * (queue_info_nce(za, torch.cat([kb * scale, old]), kw["tau"])
                               + queue_info_nce(zb, torch.cat([ka * scale, old]), kw["tau"]))
+            if n_hard:
+                yn = enc(xn).reshape(n_anchor, n_hard, -1)
+                hard = hard_negative_loss(layout, ya[:n_anchor], yb[:n_anchor], yn, radius.detach(), kw["tau"])
+                loss = loss + kw["hard_weight"] * hard
+                tot_hard += hard.item()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -286,12 +344,16 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
         writer.add_scalar("stage1/loss", tot / kw["enc_steps_per_epoch"], ep)
         if layout.circ:
             writer.add_scalar("stage1/circle_radius", log_radius.exp().item(), ep)
+        if n_hard:
+            writer.add_scalar("stage1/hard_loss", tot_hard / kw["enc_steps_per_epoch"], ep)
         if (ep + 1) % max(1, kw["enc_epochs"] // 10) == 0 or ep + 1 == kw["enc_epochs"]:
             rep = probe_chart(env, layout, enc, kw, dev)
             for key, v in rep.items():
                 writer.add_scalar(key, v, ep)
             if layout.circ:
                 rep = {"stage1/circle_radius": log_radius.exp().item(), **rep}
+            if n_hard:
+                rep = {"stage1/hard_loss": tot_hard / kw["enc_steps_per_epoch"], **rep}
             summary = "  ".join(f"{key.removeprefix('stage1/')} {v:.4f}" for key, v in rep.items())
             tqdm.write(f"  stage1 ep {ep + 1}: loss {tot / kw['enc_steps_per_epoch']:.4f}  {summary}")
     enc.circle_radius = float(log_radius.exp().item())
@@ -575,6 +637,16 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
 @click.option("--temporal-k-max", type=int, default=None,
               help="temporal: draw each pair's offset uniformly from [temporal-k, temporal-k-max] "
                    "[default: always temporal-k]")
+@click.option("--hard-negatives", type=int, default=0, show_default=True,
+              help="Angles: m same-position negatives per anchor in an extra circle-only InfoNCE term "
+                   "(jitter: true positions with random angles; temporal: nearest frames of other "
+                   "episodes in the current flat chart). 0 = off")
+@click.option("--hard-anchors", type=int, default=64, show_default=True,
+              help="--hard-negatives: anchors per step that get the extra term")
+@click.option("--hard-pool", type=int, default=64, show_default=True,
+              help="--hard-negatives, temporal: draw negatives from this many nearest frames")
+@click.option("--hard-weight", type=float, default=1.0, show_default=True,
+              help="--hard-negatives: weight of the extra term")
 @click.option("--queue-size", type=int, default=0, show_default=True,
               help="Extra negatives: a queue of this many recent keys from an EMA copy of the encoder "
                    "(MoCo); 0 = in-batch negatives only")
