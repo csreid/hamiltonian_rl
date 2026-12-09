@@ -223,10 +223,6 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     # Negative queue (MoCo): keys from an EMA copy of the encoder, stored at radius 1 and flat
     # scale 1 (scaled at use), so the radius and flat scale can keep changing under them.
     use_queue = kw["queue_size"] > 0
-    if use_queue:
-        key_enc = copy.deepcopy(enc).requires_grad_(False)
-        queue = torch.zeros(kw["queue_size"], layout.width, device=dev)
-        q_ptr, q_fill = 0, 0
 
     # Input centering: mean frame over the positions stage 1 will see.
     with torch.no_grad():
@@ -235,6 +231,13 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
         else:
             sample = env.sample_positions(8192, g)
         enc.x_mean.copy_(torch.cat([env.render(c.to(dev), kw["img_size"]) for c in sample.split(2048)]).mean(0))
+
+    if use_queue:
+        # Copied after input centering, so the key encoder gets the same x_mean buffer
+        # (the EMA below only moves parameters, never buffers).
+        key_enc = copy.deepcopy(enc).requires_grad_(False)
+        queue = torch.zeros(kw["queue_size"], layout.width, device=dev)
+        q_ptr, q_fill = 0, 0
 
     for ep in tqdm(range(kw["enc_epochs"]), desc="Stage 1 (encoder)", dynamic_ncols=True):
         enc.train()
