@@ -57,8 +57,9 @@ Stage-1 positive pairs (``--pair-mode``):
             --sigma-angle for angles (uses the true position to build pairs)
   temporal  frames (x_t, x_{t+k}) from the training rollouts (no ground truth)
 
-Environment parameters go in ``--env-kw`` as a YAML mapping, e.g.
-``--env-kw '{damping: 0.1, drag: 0.0}'`` (or an ``env_kw:`` mapping in --config).
+Environment parameters go in ``--env-kw``, e.g.
+``--env-kw damping=0.1,drag=0.0`` (or YAML ``'{damping: 0.1}'``, or an
+``env_kw:`` mapping in --config).
 
 Run (workstation):
     just run experiments/two_stage.py --env point_mass --state-source encoded
@@ -96,19 +97,32 @@ from hamilton_rl.models import HamiltonianFlowModel  # noqa: E402
 
 
 class YamlMapping(click.ParamType):
-    """A mapping given as YAML text on the CLI, or as a mapping directly in --config."""
+    """A mapping: ``key=value[,key=value...]`` (shell-safe, values parsed as YAML),
+    YAML text like ``'{damping: 0.1}'``, or a mapping directly in --config."""
 
-    name = "yaml-mapping"
+    name = "mapping"
 
     def convert(self, value, param, ctx):
         if isinstance(value, dict):
             return value
+        value = (value or "").strip()
+        if value and not value.startswith("{") and "=" in value:
+            out = {}
+            for item in value.split(","):
+                k, sep, v = item.partition("=")
+                if not sep or not k.strip():
+                    self.fail(f"expected key=value pairs separated by commas, got {item!r}", param, ctx)
+                try:
+                    out[k.strip()] = yaml.safe_load(v.strip())
+                except yaml.YAMLError as e:
+                    self.fail(f"bad value for {k.strip()!r}: {e}", param, ctx)
+            return out
         try:
             out = yaml.safe_load(value) if value else {}
         except yaml.YAMLError as e:
             self.fail(f"not valid YAML: {e}", param, ctx)
         if not isinstance(out, dict):
-            self.fail(f"expected a mapping like '{{damping: 0.1}}', got {value!r}", param, ctx)
+            self.fail(f"expected key=value pairs or a mapping like '{{damping: 0.1}}', got {value!r}", param, ctx)
         return out
 
 
@@ -493,7 +507,8 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
 @config_option
 @click.option("--env", "env_name", type=click.Choice(sorted(ENVS)), default="point_mass", show_default=True)
 @click.option("--env-kw", type=YamlMapping(), default="{}", show_default=True,
-              help="Env parameters as a YAML mapping (see the env's dataclass fields in data/envs.py)")
+              help="Env parameters, e.g. draw_scale=3,damping=0.1 (or YAML '{draw_scale: 3}'); "
+                   "see the env's dataclass fields in data/envs.py")
 @click.option("--state-source", type=click.Choice(["true", "true_fd", "encoded"]), default="encoded", show_default=True)
 @click.option("--seed", type=int, default=0, show_default=True)
 # data

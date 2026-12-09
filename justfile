@@ -1,4 +1,6 @@
 set shell := ["bash", "-euo", "pipefail", "-c"]
+# Recipe arguments reach the shell as "$@", so quoted arguments keep their spaces.
+set positional-arguments
 
 sync:
     git add .
@@ -8,7 +10,7 @@ sync:
 run script *args:
     git fetch origin
     git reset --hard origin/main
-    PYTHONPATH=. uv run python {{script}} {{args}}
+    PYTHONPATH=. uv run python "$@"
 
 [working-directory: 'notes']
 build-update-slides:
