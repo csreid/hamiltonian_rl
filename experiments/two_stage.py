@@ -241,6 +241,22 @@ def hard_negative_loss(layout, ya, yb, yn, radius, tau) -> torch.Tensor:
     return F.cross_entropy(logits, torch.zeros(len(ua), dtype=torch.long, device=ua.device))
 
 
+def coord_hard_negative_loss(layout, ya, yb, yn, radius, rms, flat_scale, tau) -> torch.Tensor:
+    """Full-embedding InfoNCE: anchor i against its positive and its m one-coordinate-off negatives.
+
+    ya, yb: (A, width); yn: (A, m, width), all with gradient. Each negative matches the anchor in
+    every coordinate but one (see --hard-mode coord), so separating it from the positive needs
+    that coordinate in the chart -- pressure on every coordinate, whatever the dimension.
+    """
+    A, m, w = yn.shape
+    za = layout.embedding(ya, radius, rms, flat_scale)
+    zb = layout.embedding(yb, radius, rms, flat_scale)
+    zn = layout.embedding(yn.reshape(A * m, w), radius, rms, flat_scale).reshape(A, m, -1)
+    cand = torch.cat([zb[:, None], zn], 1)                        # (A, 1 + m, embed)
+    logits = -(za[:, None] - cand).pow(2).sum(-1) / tau
+    return F.cross_entropy(logits, torch.zeros(A, dtype=torch.long, device=za.device))
+
+
 @torch.no_grad()
 def chart_flat_cache(layout, enc, frames_at, n: int, dev) -> torch.Tensor:
     """Current flat chart coordinates of every training frame: (n, n_flat) on ``dev``."""
@@ -309,7 +325,10 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     # Same-position hard negatives for the angles (see hard_negative_loss). Jitter: true positions,
     # like jitter pairs themselves. Temporal: nearest training frames in the current flat chart
     # (other episodes only) -- no ground truth.
-    n_hard = kw["hard_negatives"] if layout.circ and layout.flat else 0
+    coord_mode = kw["hard_mode"] == "coord"
+    if coord_mode and kw["hard_negatives"] and kw["pair_mode"] != "jitter":
+        raise click.UsageError("--hard-mode coord is only implemented for --pair-mode jitter")
+    n_hard = kw["hard_negatives"] if coord_mode or (layout.circ and layout.flat) else 0
     n_anchor = min(bs, kw["hard_anchors"])
     flat_cols = torch.tensor(layout.flat)
     circ_cols = torch.tensor(layout.circ)
@@ -335,7 +354,15 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 if vel_comp:
                     xp = frames_at(ia - 1)
             if hard_on:
-                if kw["pair_mode"] == "jitter":
+                if coord_mode:
+                    # Anchor + the positives' own jitter on every coordinate, then one coordinate
+                    # (uniform choice) redrawn from the position distribution.
+                    qn = qa[:n_anchor, None] + sigma * torch.randn(n_anchor, n_hard, d, generator=g)
+                    fresh = env.sample_positions(n_anchor * n_hard, g).reshape(n_anchor, n_hard, d)
+                    which = torch.randint(d, (n_anchor, n_hard), generator=g)
+                    redraw = torch.nn.functional.one_hot(which, d).bool()
+                    qn = torch.where(redraw, fresh, qn)
+                elif kw["pair_mode"] == "jitter":
                     qn = qa[:n_anchor, None].repeat(1, n_hard, 1)
                     qn[..., flat_cols] += sigma[flat_cols] * torch.randn(n_anchor, n_hard, len(flat_cols), generator=g)
                     qn[..., circ_cols] = (torch.rand(n_anchor, n_hard, len(circ_cols), generator=g) * 2 - 1) * np.pi
@@ -384,7 +411,11 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                               + queue_info_nce(zb, torch.cat([ka * scale, old]), kw["tau"]))
             if hard_on:
                 yn = enc(xn).reshape(n_anchor, n_hard, -1)
-                hard = hard_negative_loss(layout, ya[:n_anchor], yb[:n_anchor], yn, radius.detach(), kw["tau"])
+                if coord_mode:
+                    hard = coord_hard_negative_loss(layout, ya[:n_anchor], yb[:n_anchor], yn, radius.detach(),
+                                                    rms, flat_scale, kw["tau"])
+                else:
+                    hard = hard_negative_loss(layout, ya[:n_anchor], yb[:n_anchor], yn, radius.detach(), kw["tau"])
                 loss = loss + kw["hard_weight"] * hard
                 tot_hard += hard.item()
             opt.zero_grad()
@@ -465,6 +496,13 @@ def probe_chart(env: TwoStageEnv, layout: ChartLayout, enc, kw, dev) -> dict:
         if f:  # ...and carries no position
             _, _, r2_pos, _ = affine_fit(qn[:, f], circ)
             rep[f"stage1/circle_pos_leak_q{j}"] = r2_pos
+    # Per-coordinate decodability: R² of each true coordinate (an angle as its (cos, sin))
+    # as an affine function of the whole chart (flat outputs and each chart angle's cos, sin).
+    # Unit-free, unlike the singular-value ratio: low r2 means that coordinate is (linearly) missing.
+    feats = np.concatenate([qhn[:, f]] + [np.stack([np.cos(qhn[:, j]), np.sin(qhn[:, j])], 1) for j in c], 1)
+    for j in range(qn.shape[1]):
+        target = np.stack([np.cos(qn[:, j]), np.sin(qn[:, j])], 1) if j in c else qn[:, j : j + 1]
+        rep[f"stage1/decode_r2_q{j}"] = affine_fit(feats, target)[2]
     n_walk = 512
     base = env.sample_positions(8, g)
     walk = torch.linspace(-np.pi, np.pi, n_walk + 1)[:-1]
@@ -703,6 +741,10 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
               help="Angles: m same-position negatives per anchor in an extra circle-only InfoNCE term "
                    "(jitter: true positions with random angles; temporal: nearest frames of other "
                    "episodes in the current flat chart). 0 = off")
+@click.option("--hard-mode", type=click.Choice(["circle", "coord"]), default="circle", show_default=True,
+              help="--hard-negatives: circle = same position, random angle, circle-only term (above); "
+                   "coord = every coordinate matches the anchor (up to jitter) except one, redrawn at "
+                   "random, full-embedding term (jitter only)")
 @click.option("--hard-start-epoch", type=int, default=0, show_default=True,
               help="--hard-negatives: switch the extra term on at this epoch (temporal: lets the "
                    "flat chart it mines neighbours from form first)")
