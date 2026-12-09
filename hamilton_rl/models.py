@@ -1204,6 +1204,103 @@ class LearnedDissipationBlock(nn.Module):
         return L @ L.transpose(-2, -1)
 
 
+class PositionDependentMassHamiltonian(nn.Module):
+    """H(q, p) = ½ pᵀ M⁻¹(q) p + V(q) with a learned configuration-dependent mass
+    (Duong et al., "Port-Hamiltonian Neural ODE Networks on Lie Groups", eq. 40).
+
+    M⁻¹(q) = L(q) L(q)ᵀ + εI with L(q) = L0 + ΔL(q): L0 a constant lower-
+    triangular factor with softplus-positive diagonal (as QuadraticKinetic), ΔL
+    a small MLP of q filling the lower triangle, last layer zero-initialised —
+    so training starts from the constant-mass model M⁻¹ = (1 + ε) I. The εI
+    term keeps M⁻¹ positive definite even where L(q) degenerates.
+
+    Not separable (T depends on q), so it needs a non-splitting integrator (RK4).
+    Needed whenever the position chart is curvilinear: Euler angles (drone
+    attitude), or a stage-1 chart that is a nonlinear warp of the true one.
+    periodic_q: angles enter both nets as (cos q, sin q).
+    """
+
+    separable = False
+
+    def __init__(self, q_dim: int, periodic_q: tuple[bool, ...] | None = None, eps: float = 1e-3,
+                 hidden: int = 64):
+        super().__init__()
+        self.q_dim, self.eps = q_dim, eps
+        periodic_q = _periodic_or_none(periodic_q)
+        if periodic_q is not None and len(periodic_q) != q_dim:
+            raise ValueError(f"periodic_q has {len(periodic_q)} entries for q_dim={q_dim}")
+        q_in = PeriodicEmbed(periodic_q).out_dim if periodic_q is not None else q_dim
+
+        def embed():
+            return [PeriodicEmbed(periodic_q)] if periodic_q is not None else []
+
+        self.mass_chol = nn.Parameter(torch.zeros(q_dim, q_dim))
+        with torch.no_grad():
+            self.mass_chol.diagonal().fill_(math.log(math.e - 1))  # softplus = 1: start at M⁻¹ ≈ I
+        n_tril = q_dim * (q_dim + 1) // 2
+        self.l_net = nn.Sequential(*embed(), nn.Linear(q_in, hidden), nn.Tanh(), nn.Linear(hidden, n_tril))
+        nn.init.zeros_(self.l_net[-1].weight)
+        nn.init.zeros_(self.l_net[-1].bias)
+        self.register_buffer("_tril_idx", torch.tril_indices(q_dim, q_dim), persistent=False)
+        self.potential = nn.Sequential(
+            *embed(),
+            nn.Linear(q_in, 256),
+            nn.Softplus(),
+            nn.Linear(256, 256),
+            nn.Softplus(),
+            nn.Linear(256, 1),
+        )
+
+    def L(self, q: torch.Tensor) -> torch.Tensor:
+        """(B, q_dim) -> (B, q_dim, q_dim) lower-triangular factor L(q)."""
+        L0 = self.mass_chol.tril(-1) + torch.diag(F.softplus(self.mass_chol.diagonal()))
+        dL = q.new_zeros(*q.shape[:-1], self.q_dim, self.q_dim)
+        dL[..., self._tril_idx[0], self._tril_idx[1]] = self.l_net(q)
+        return L0 + dL
+
+    def M_inv(self, q: torch.Tensor) -> torch.Tensor:
+        """Inverse mass M⁻¹(q) = L Lᵀ + εI, (B, q_dim, q_dim), symmetric positive definite."""
+        L = self.L(q)
+        return L @ L.transpose(-1, -2) + self.eps * torch.eye(self.q_dim, device=q.device, dtype=q.dtype)
+
+    def kinetic(self, q: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+        Ltp = (self.L(q).transpose(-1, -2) @ p.unsqueeze(-1)).squeeze(-1)  # pᵀ L Lᵀ p = ‖Lᵀp‖²
+        return 0.5 * (Ltp.pow(2).sum(-1) + self.eps * p.pow(2).sum(-1))
+
+    def forward(self, q: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+        return self.kinetic(q, p) + self.potential(q).squeeze(-1)
+
+
+class StateDependentInput(nn.Module):
+    """Learned configuration-dependent input matrix B(q) = B0 + N(q), (B, q_dim, control_dim).
+
+    B0 is a learned constant; N is a small MLP with a zero-initialised last
+    layer, so training starts from the constant-B model. B depends on q only
+    (not p), like a physical input matrix (thrust along the body axis), which
+    keeps the leapfrog step's kicks exactly invertible. periodic_q: angles
+    enter N as (cos q, sin q).
+    """
+
+    def __init__(self, q_dim: int, control_dim: int, periodic_q: tuple[bool, ...] | None = None, hidden: int = 64):
+        super().__init__()
+        self.q_dim, self.control_dim = q_dim, control_dim
+        self.B0 = nn.Parameter(torch.zeros(q_dim, control_dim))
+        nn.init.normal_(self.B0, std=1e-2)
+        periodic_q = _periodic_or_none(periodic_q)
+        embed = [PeriodicEmbed(periodic_q)] if periodic_q is not None else []
+        self.net = nn.Sequential(
+            *embed,
+            nn.Linear(embed[0].out_dim if embed else q_dim, hidden),
+            nn.Tanh(),
+            nn.Linear(hidden, q_dim * control_dim),
+        )
+        nn.init.zeros_(self.net[-1].weight)
+        nn.init.zeros_(self.net[-1].bias)
+
+    def forward(self, q: torch.Tensor) -> torch.Tensor:
+        return self.B0 + self.net(q).reshape(*q.shape[:-1], self.q_dim, self.control_dim)
+
+
 class HamiltonianFlowModel(nn.Module):
     """Phase 2 model: learns Φ mapping precomputed h_t → (q, p) for Hamiltonian dynamics.
 
@@ -1255,6 +1352,19 @@ class HamiltonianFlowModel(nn.Module):
                      they are 2π-periodic in it and q itself can stay
                      unwrapped. Canonical modules are unaffected. None or
                      all-False builds exactly the non-periodic model.
+        state_dep_b: if True (all-learned sources only), the input matrix is
+                     configuration-dependent, B(q) = B0 + MLP(q) (see
+                     StateDependentInput) — e.g. thrust along a body axis
+                     whose direction depends on the attitude. get_B() then
+                     returns the constant part B0; get_B(q) the full B(q).
+        state_dep_mass: if True (all-learned sources, rk4 only), H = ½ pᵀM⁻¹(q)p
+                     + V(q) with a learned configuration-dependent mass (see
+                     PositionDependentMassHamiltonian). The model's external
+                     state is then (q, q̇), velocity, as the two-stage data is:
+                     controlled_step / reverse_step convert to the canonical
+                     momentum p = M(q) q̇ (Legendre transform), integrate, and
+                     convert back with q̇ = M⁻¹(q) p; state_energy(q, q̇)
+                     evaluates H at the corresponding momentum.
 
     Any h/r/b_source other than "learned" only ever applies to a designated
     "physical" sub-block of the (q, p) phase space, sized and pinned to a
@@ -1294,6 +1404,8 @@ class HamiltonianFlowModel(nn.Module):
         active_phase_dims: int | None = None,
         phi_source: str = "learned",
         periodic_q: tuple[bool, ...] | list[bool] | None = None,
+        state_dep_b: bool = False,
+        state_dep_mass: bool = False,
     ):
         super().__init__()
         if physics not in _PHYSICS_REGISTRY:
@@ -1328,6 +1440,14 @@ class HamiltonianFlowModel(nn.Module):
         self.integrator = integrator
         self._learned_state_dep_r = state_dep_r
         self.block_mode = block_mode
+        if state_dep_b and block_mode:
+            raise ValueError("state_dep_b requires h_source == r_source == b_source == 'learned'")
+        self._state_dep_b = state_dep_b
+        if state_dep_mass and block_mode:
+            raise ValueError("state_dep_mass requires h_source == r_source == b_source == 'learned'")
+        if state_dep_mass and integrator == "leapfrog":
+            raise ValueError("state_dep_mass makes H non-separable; use integrator='rk4'")
+        self.state_dep_mass = state_dep_mass
         self.physics = physics
         self.phi_source = phi_source
         _phys_cfg = _PHYSICS_REGISTRY[physics]
@@ -1348,6 +1468,8 @@ class HamiltonianFlowModel(nn.Module):
             "active_phase_dims": active_phase_dims,
             "phi_source": phi_source,
             "periodic_q": None if periodic_q is None else [bool(c) for c in periodic_q],
+            "state_dep_b": state_dep_b,
+            "state_dep_mass": state_dep_mass,
         }
         q_dim = latent_dim // 2
         periodic_q = _periodic_or_none(periodic_q)
@@ -1386,7 +1508,9 @@ class HamiltonianFlowModel(nn.Module):
         self.phi_p = _flow_cls(p_dim)
 
         # ── H ──
-        if not block_mode:
+        if state_dep_mass:
+            self.hamiltonian = PositionDependentMassHamiltonian(q_dim, periodic_q)
+        elif not block_mode:
             self.hamiltonian = MLPHamiltonianNet(
                 latent_dim, separable=separable, quadratic_t=quadratic_t, periodic_q=periodic_q
             )
@@ -1425,8 +1549,11 @@ class HamiltonianFlowModel(nn.Module):
             # over the momentum block, R = [[0, 0], [0, L Lᵀ]] (nonzero qq-block
             # would break q̇ = ∂H/∂p), and a single learned B.
             self._r_learned = LearnedDissipationBlock(q_dim, latent_dim, state_dep_r, periodic_q)
-            self.B = nn.Parameter(torch.zeros(q_dim, control_dim))
-            nn.init.normal_(self.B, std=1e-2)
+            if state_dep_b:
+                self.B_net = StateDependentInput(q_dim, control_dim, periodic_q)
+            else:
+                self.B = nn.Parameter(torch.zeros(q_dim, control_dim))
+                nn.init.normal_(self.B, std=1e-2)
             self._has_dissipation = True
         else:
             if r_source == "learned":
@@ -1530,7 +1657,11 @@ class HamiltonianFlowModel(nn.Module):
         R[..., q_dim:, q_dim:] = R_pp
         return R
 
-    def get_B(self) -> torch.Tensor:
+    def get_B(self, q: torch.Tensor | None = None) -> torch.Tensor:
+        """Input matrix, (q_dim, control_dim). With state_dep_b: B(q), (B, q_dim, control_dim),
+        when q is given, else the constant part B0."""
+        if self._state_dep_b:
+            return self.B_net.B0 if q is None else self.B_net(self._masked_q(q))
         if not self.block_mode:
             return self.B
         b_phys = self.B_phys if self.b_source == "learned" else self.B_phys_fixed
@@ -1550,6 +1681,8 @@ class HamiltonianFlowModel(nn.Module):
 
     def b_parameters(self) -> list[nn.Parameter]:
         """The learned B parameters (empty if B is fully fixed) — for the structural_lr group."""
+        if self._state_dep_b:
+            return list(self.B_net.parameters())
         if not self.block_mode:
             return [self.B]
         params = [self.B_phys] if self.b_source == "learned" else []
@@ -1560,6 +1693,25 @@ class HamiltonianFlowModel(nn.Module):
     def structural_parameters(self) -> list[nn.Parameter]:
         """The learned structure parameters (R and B) — for the structural_lr group."""
         return self.r_parameters() + self.b_parameters()
+
+    def to_momentum(self, q: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        """state_dep_mass: canonical momentum p = M(q) q̇ of velocity v at q."""
+        return torch.linalg.solve(self.hamiltonian.M_inv(self._masked_q(q)), v.unsqueeze(-1)).squeeze(-1)
+
+    def to_velocity(self, q: torch.Tensor, p: torch.Tensor) -> torch.Tensor:
+        """state_dep_mass: q̇ = M⁻¹(q) p (= ∂H/∂p)."""
+        return (self.hamiltonian.M_inv(self._masked_q(q)) @ p.unsqueeze(-1)).squeeze(-1)
+
+    def state_energy(self, q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+        """H at an external state (q, s): s is q̇ with state_dep_mass, else the momentum itself."""
+        p = self.to_momentum(q, s) if self.state_dep_mass else s
+        return self.hamiltonian(self._masked_q(q), self._masked_p(p))
+
+    def _control_force(self, q: torch.Tensor, u: torch.Tensor) -> torch.Tensor:
+        """B u, with B evaluated at q when it is state-dependent. (B, q_dim)."""
+        if self._state_dep_b:
+            return (self.get_B(q) @ u.unsqueeze(-1)).squeeze(-1)
+        return u @ self.get_B().T
 
     def _masked_q(self, q: torch.Tensor) -> torch.Tensor:
         """q with dims >= active_phase_dims zeroed (no-op unless the ablation is set)."""
@@ -1631,8 +1783,7 @@ class HamiltonianFlowModel(nn.Module):
         u: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         dq, dp = self._dynamics(q, p)
-        Bu = u @ self.get_B().T
-        dp = dp + Bu
+        dp = dp + self._control_force(q, u)
         return dq, dp
 
     @torch.enable_grad()
@@ -1652,6 +1803,9 @@ class HamiltonianFlowModel(nn.Module):
         """
         if dt is None:
             dt = self.dt
+        if self.state_dep_mass:  # external state is (q, q̇): integrate in canonical (q, M(q)q̇)
+            q_next, m_next = self._rk4_step(q, self.to_momentum(q, p), u, dt)
+            return self._freeze_inactive(q, p, q_next, self.to_velocity(q_next, m_next))
         if self.integrator == "leapfrog":
             q_next, p_next = self._leapfrog_step(q, p, u, dt)
         else:
@@ -1755,10 +1909,11 @@ class HamiltonianFlowModel(nn.Module):
         if self._has_dissipation:
             q, p = self._dissipation_substep(q, p, dt / 2)
 
-        Bu = u @ self.get_B().T  # constant force on p (zero-order hold)
-        p = p - (dt / 2) * self._grad_V(q) + (dt / 2) * Bu
+        # Control force Bu (zero-order hold u); with a state-dependent B each half-kick
+        # evaluates B at its own q, like ∇V, so the step stays exactly invertible.
+        p = p - (dt / 2) * self._grad_V(q) + (dt / 2) * self._control_force(q, u)
         q = q + dt * self._grad_T(p)
-        p = p - (dt / 2) * self._grad_V(q) + (dt / 2) * Bu
+        p = p - (dt / 2) * self._grad_V(q) + (dt / 2) * self._control_force(q, u)
 
         if self._has_dissipation:
             q, p = self._dissipation_substep(q, p, dt / 2)
@@ -1783,6 +1938,9 @@ class HamiltonianFlowModel(nn.Module):
         """
         if dt is None:
             dt = self.dt
+        if self.state_dep_mass:
+            q_prev, m_prev = self._rk4_step(q, self.to_momentum(q, p), u, -dt)
+            return self._freeze_inactive(q, p, q_prev, self.to_velocity(q_prev, m_prev))
         if self.integrator == "leapfrog":
             q_prev, p_prev = self._leapfrog_step_inverse(q, p, u, dt)
         else:
@@ -1796,10 +1954,9 @@ class HamiltonianFlowModel(nn.Module):
         if self._has_dissipation:
             q, p = self._dissipation_substep(q, p, -dt / 2)
 
-        Bu = u @ self.get_B().T
-        p = p + (dt / 2) * self._grad_V(q) - (dt / 2) * Bu
+        p = p + (dt / 2) * self._grad_V(q) - (dt / 2) * self._control_force(q, u)
         q = q - dt * self._grad_T(p)
-        p = p + (dt / 2) * self._grad_V(q) - (dt / 2) * Bu
+        p = p + (dt / 2) * self._grad_V(q) - (dt / 2) * self._control_force(q, u)
 
         if self._has_dissipation:
             q, p = self._dissipation_substep(q, p, -dt / 2)

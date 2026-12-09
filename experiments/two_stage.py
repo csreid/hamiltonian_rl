@@ -242,11 +242,10 @@ def hard_negative_loss(layout, ya, yb, yn, radius, tau) -> torch.Tensor:
 
 
 @torch.no_grad()
-def chart_flat_cache(env, layout, enc, Q: torch.Tensor, kw, dev) -> torch.Tensor:
-    """Current flat chart coordinates of every training frame: (N·(T+1), n_flat) on ``dev``."""
+def chart_flat_cache(layout, enc, frames_at, n: int, dev) -> torch.Tensor:
+    """Current flat chart coordinates of every training frame: (n, n_flat) on ``dev``."""
     enc.eval()
-    flat = Q.reshape(-1, Q.shape[-1])
-    out = torch.cat([enc(render_obs(env, c.to(dev), kw))[:, : len(layout.flat)] for c in flat.split(4096)])
+    out = torch.cat([enc(frames_at(c))[:, : len(layout.flat)] for c in torch.arange(n, device=dev).split(4096)])
     enc.train()
     return out
 
@@ -275,13 +274,30 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     if vel_comp and (kw["pair_mode"] != "temporal" or use_queue or kw["hard_negatives"]):
         raise click.UsageError("--vel-comp needs --pair-mode temporal, without --queue-size or --hard-negatives")
 
+    # Training frames by flat index into Q (temporal mode). With --frame-cache every training
+    # position is rendered once up front and kept as uint8 on ``dev``; otherwise rendered per use.
+    T1 = Q.shape[1]
+    Qf = Q.reshape(-1, d)
+    use_cache = kw["pair_mode"] == "temporal" and kw["frame_cache"]
+    if use_cache:
+        with torch.no_grad():
+            frames = torch.cat([(env.render(c.to(dev), kw["img_size"]).clamp(0, 1) * 255).round().to(torch.uint8)
+                                for c in tqdm(Qf.split(2048), desc="Caching training frames", dynamic_ncols=True)])
+
+    def frames_at(idx: torch.Tensor) -> torch.Tensor:
+        if not use_cache:
+            return render_obs(env, Qf[idx.cpu()].to(dev), kw)
+        x = frames[idx.to(dev)].float() / 255.0
+        return x + kw["pixel_noise"] * torch.randn_like(x) if kw["pixel_noise"] > 0 else x
+
     # Input centering: mean frame over the positions stage 1 will see.
     with torch.no_grad():
         if kw["pair_mode"] == "temporal":
-            sample = Q.reshape(-1, d)[torch.randint(Q.shape[0] * Q.shape[1], (8192,), generator=g)]
+            sample_idx = torch.randint(len(Qf), (8192,), generator=g)
+            enc.x_mean.copy_(torch.cat([frames_at(c) for c in sample_idx.split(2048)]).mean(0))
         else:
             sample = env.sample_positions(8192, g)
-        enc.x_mean.copy_(torch.cat([env.render(c.to(dev), kw["img_size"]) for c in sample.split(2048)]).mean(0))
+            enc.x_mean.copy_(torch.cat([env.render(c.to(dev), kw["img_size"]) for c in sample.split(2048)]).mean(0))
 
     if use_queue:
         # Copied after input centering, so the key encoder gets the same x_mean buffer
@@ -302,48 +318,51 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     for ep in tqdm(range(kw["enc_epochs"]), desc="Stage 1 (encoder)", dynamic_ncols=True):
         hard_on = n_hard and ep >= kw["hard_start_epoch"]
         if hard_on and kw["pair_mode"] == "temporal":
-            cache = chart_flat_cache(env, layout, enc, Q, kw, dev)
+            cache = chart_flat_cache(layout, enc, frames_at, len(Qf), dev)
         enc.train()
         tot, tot_hard = 0.0, 0.0
         for _ in range(kw["enc_steps_per_epoch"]):
             if kw["pair_mode"] == "jitter":
                 qa = env.sample_positions(bs, g)
                 qb = qa + sigma * torch.randn(bs, d, generator=g)
+                xa, xb = render_obs(env, qa.to(dev), kw), render_obs(env, qb.to(dev), kw)
             else:
                 r = torch.randint(Q.shape[0], (bs,), generator=g)
-                t = torch.randint(int(vel_comp), Q.shape[1] - k_max, (bs,), generator=g)  # --vel-comp: needs t−1
+                t = torch.randint(int(vel_comp), T1 - k_max, (bs,), generator=g)  # --vel-comp: needs t−1
                 kk = torch.randint(k, k_max + 1, (bs,), generator=g)  # = k when --temporal-k-max is unset
-                qa, qb = Q[r, t], Q[r, t + kk]
+                ia = r * T1 + t
+                xa, xb = frames_at(ia), frames_at(ia + kk)
                 if vel_comp:
-                    qp = Q[r, t - 1]
+                    xp = frames_at(ia - 1)
             if hard_on:
                 if kw["pair_mode"] == "jitter":
                     qn = qa[:n_anchor, None].repeat(1, n_hard, 1)
                     qn[..., flat_cols] += sigma[flat_cols] * torch.randn(n_anchor, n_hard, len(flat_cols), generator=g)
                     qn[..., circ_cols] = (torch.rand(n_anchor, n_hard, len(circ_cols), generator=g) * 2 - 1) * np.pi
                 else:
-                    a_idx = (r[:n_anchor] * Q.shape[1] + t[:n_anchor]).to(dev)
+                    a_idx = ia[:n_anchor].to(dev)
                     dist = torch.cdist(cache[a_idx], cache)
                     if kw["hard_match"] == "ring":
                         # Negatives as far from the anchor (in the chart) as its positive is, so
                         # nearness in position can't single the positive out; only the angle can.
-                        b_idx = (r[:n_anchor] * Q.shape[1] + t[:n_anchor] + kk[:n_anchor]).to(dev)
+                        b_idx = (ia[:n_anchor] + kk[:n_anchor]).to(dev)
                         d_pos = (cache[a_idx] - cache[b_idx]).norm(dim=-1, keepdim=True)
                         dist = (dist - d_pos).abs()
                     dist[ep_id[None] == ep_id[a_idx][:, None]] = float("inf")
                     pool = dist.topk(kw["hard_pool"], largest=False).indices        # (A, pool)
                     pick = torch.randint(kw["hard_pool"], (n_anchor, n_hard), generator=g).to(dev)
-                    qn = Q.reshape(-1, d)[pool.gather(1, pick).cpu()]
-                xn = render_obs(env, qn.reshape(-1, d).to(dev), kw)
+                    qn = None
+                    xn = frames_at(pool.gather(1, pick).reshape(-1))
+                if qn is not None:
+                    xn = render_obs(env, qn.reshape(-1, d).to(dev), kw)
             radius = log_radius.exp()
-            xa, xb = render_obs(env, qa.to(dev), kw), render_obs(env, qb.to(dev), kw)
             ya, yb = enc(xa), enc(xb)
             rms = layout.flat_spread(ya, yb) if flat_norm else None
             if vel_comp:
                 # Velocity-compensated critic: x_{t+k}'s positive is the constant-velocity
                 # extrapolation from (x_{t−1}, x_t) in the current chart, so the spread around it
                 # is from accelerations only, not from the (unseen) velocity.
-                yp = enc(render_obs(env, qp.to(dev), kw))
+                yp = enc(xp)
                 za = layout.embedding(ya, radius, rms, flat_scale)
                 zp = layout.embedding(yp, radius, rms, flat_scale)
                 zb = layout.embedding(yb, radius, rms, flat_scale)
@@ -553,7 +572,7 @@ def energy_report(env: TwoStageEnv, model, model_eps, truth, device):
     model.eval()
     d = env.q_dim
     S = torch.cat([s for s, _ in model_eps]).to(device)
-    H = model.hamiltonian(S[:, :d], S[:, d:]).reshape(-1).cpu().numpy()
+    H = model.state_energy(S[:, :d], S[:, d:]).reshape(-1).cpu().numpy()
     Ei = np.concatenate([env.energy_components(s) for s in truth])
     E = Ei.sum(1)
     a, b = np.polyfit(E, H, 1)
@@ -696,6 +715,9 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
               help="--hard-negatives, temporal: draw negatives from this many nearest frames")
 @click.option("--hard-weight", type=float, default=1.0, show_default=True,
               help="--hard-negatives: weight of the extra term")
+@click.option("--frame-cache/--no-frame-cache", default=True, show_default=True,
+              help="temporal: render every training position once up front (uint8 on the training "
+                   "device) instead of re-rendering each step; needed for slow renderers (drone)")
 @click.option("--queue-size", type=int, default=0, show_default=True,
               help="Extra negatives: a queue of this many recent keys from an EMA copy of the encoder "
                    "(MoCo); 0 = in-batch negatives only")
@@ -720,6 +742,12 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
 @click.option("--quadratic-t/--no-quadratic-t", default=True, show_default=True)
 @click.option("--state-dep-r/--no-state-dep-r", default=True, show_default=True,
               help="Needed for a learned R to express quadratic drag")
+@click.option("--state-dep-b/--no-state-dep-b", default=False, show_default=True,
+              help="Configuration-dependent input matrix B(q) = B0 + MLP(q) (e.g. thrust along a "
+                   "body axis); all-learned sources only")
+@click.option("--state-dep-mass/--no-state-dep-mass", default=False, show_default=True,
+              help="Learned configuration-dependent mass M(q) (Duong et al.): H = ½pᵀM⁻¹(q)p + V(q), "
+                   "with p = M(q)q̇ from the finite-difference velocity. Needs --integrator rk4")
 @click.option("--integrator", type=click.Choice(["rk4", "leapfrog"]), default="leapfrog", show_default=True)
 # stage 2 training
 @click.option("--epochs", type=int, default=3000, show_default=True)
@@ -805,6 +833,7 @@ def main(**kw):
         r_source=kw["r_source"], b_source=kw["b_source"], dt=kw["dt"],
         damping=getattr(env, "damping", 0.0), drag=getattr(env, "drag", 0.0),
         integrator=kw["integrator"], quadratic_t=kw["quadratic_t"], state_dep_r=kw["state_dep_r"],
+        state_dep_b=kw["state_dep_b"], state_dep_mass=kw["state_dep_mass"],
         # physics only selects the canonical h/r/b modules; with all-learned sources it is unused.
         physics=env.physics or "pendulum", phi_source="identity", periodic_q=env.periodic,
     ).to(device)
@@ -860,7 +889,15 @@ def main(**kw):
     results.update(rep)
     results["val/rollout_loss"] = rollout_loss(model, val_eps, d, circ_mask, device)
     B = model.get_B().detach().cpu().numpy()
-    results.update({f"structure/B_{i}{j}": float(B[i, j]) for i in range(B.shape[0]) for j in range(B.shape[1])})
+    key = "B0" if kw["state_dep_b"] else "B"  # state-dependent: the constant part B0 of B(q)
+    results.update({f"structure/{key}_{i}{j}": float(B[i, j]) for i in range(B.shape[0]) for j in range(B.shape[1])})
+    if kw["state_dep_b"]:
+        # How much B(q) varies over the validation states: RMS deviation from its mean, per entry.
+        with torch.no_grad():
+            Bq = model.get_B(torch.cat([s[:, :d] for s, _ in val_eps]).to(device)).cpu()
+        dev_rms = (Bq - Bq.mean(0)).pow(2).mean(0).sqrt().numpy()
+        results.update({f"structure/B_rms_dev_{i}{j}": float(dev_rms[i, j])
+                        for i in range(dev_rms.shape[0]) for j in range(dev_rms.shape[1])})
     results = {k: float(v) for k, v in results.items()}
     (run_dir / "results.yaml").write_text(yaml.dump({"hparams": kw, "results": results}, sort_keys=False))
     torch.save({"config": model.config, "env": env.name, "env_kw": kw["env_kw"], "state_dict": model.state_dict()},
