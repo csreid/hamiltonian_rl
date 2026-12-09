@@ -203,6 +203,25 @@ def queue_info_nce(q: torch.Tensor, keys: torch.Tensor, tau: float) -> torch.Ten
     return F.cross_entropy(logits, torch.arange(len(q), device=q.device))
 
 
+def extrapolate(layout: ChartLayout, zp: torch.Tensor, za: torch.Tensor, kk: torch.Tensor) -> torch.Tensor:
+    """Constant-velocity prediction k steps past ``za`` from the step ``zp`` -> ``za``, in embedding space.
+
+    zp, za: (B, width) embeddings (``layout.embedding``) of frames t−1 and t; kk: (B,) steps.
+    Flat part: za + k·(za − zp). Circles: φ_t + k·wrap(φ_t − φ_{t−1}), put back on the circle
+    at za's radius (extrapolating the 2-D vector linearly would leave the circle).
+    """
+    nf = len(layout.flat)
+    k = kk.to(za.dtype)[:, None]
+    flat = za[:, :nf] + k * (za[:, :nf] - zp[:, :nf])
+    if not layout.circ:
+        return flat
+    ca, cp = za[:, nf:].reshape(len(za), -1, 2), zp[:, nf:].reshape(len(zp), -1, 2)
+    phi_a, phi_p = torch.atan2(ca[..., 1], ca[..., 0]), torch.atan2(cp[..., 1], cp[..., 0])
+    phi = phi_a + k * wrap_t(phi_a - phi_p)
+    u = torch.stack([torch.cos(phi), torch.sin(phi)], -1) * ca.norm(dim=-1, keepdim=True)
+    return torch.cat([flat, u.reshape(len(za), -1)], -1)
+
+
 def circle_part(layout: ChartLayout, z: torch.Tensor, radius) -> torch.Tensor:
     """(..., width) encoder outputs -> (..., 2·n_circ) circle embedding at ``radius``."""
     u = F.normalize(z[..., len(layout.flat):].reshape(*z.shape[:-1], -1, 2), dim=-1) * radius
@@ -252,6 +271,9 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     # Negative queue (MoCo): keys from an EMA copy of the encoder, stored at radius 1 and flat
     # scale 1 (scaled at use), so the radius and flat scale can keep changing under them.
     use_queue = kw["queue_size"] > 0
+    vel_comp = kw["vel_comp"]
+    if vel_comp and (kw["pair_mode"] != "temporal" or use_queue or kw["hard_negatives"]):
+        raise click.UsageError("--vel-comp needs --pair-mode temporal, without --queue-size or --hard-negatives")
 
     # Input centering: mean frame over the positions stage 1 will see.
     with torch.no_grad():
@@ -289,9 +311,11 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 qb = qa + sigma * torch.randn(bs, d, generator=g)
             else:
                 r = torch.randint(Q.shape[0], (bs,), generator=g)
-                t = torch.randint(Q.shape[1] - k_max, (bs,), generator=g)
+                t = torch.randint(int(vel_comp), Q.shape[1] - k_max, (bs,), generator=g)  # --vel-comp: needs t−1
                 kk = torch.randint(k, k_max + 1, (bs,), generator=g)  # = k when --temporal-k-max is unset
                 qa, qb = Q[r, t], Q[r, t + kk]
+                if vel_comp:
+                    qp = Q[r, t - 1]
             if hard_on:
                 if kw["pair_mode"] == "jitter":
                     qn = qa[:n_anchor, None].repeat(1, n_hard, 1)
@@ -315,7 +339,16 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
             xa, xb = render_obs(env, qa.to(dev), kw), render_obs(env, qb.to(dev), kw)
             ya, yb = enc(xa), enc(xb)
             rms = layout.flat_spread(ya, yb) if flat_norm else None
-            if not use_queue:
+            if vel_comp:
+                # Velocity-compensated critic: x_{t+k}'s positive is the constant-velocity
+                # extrapolation from (x_{t−1}, x_t) in the current chart, so the spread around it
+                # is from accelerations only, not from the (unseen) velocity.
+                yp = enc(render_obs(env, qp.to(dev), kw))
+                za = layout.embedding(ya, radius, rms, flat_scale)
+                zp = layout.embedding(yp, radius, rms, flat_scale)
+                zb = layout.embedding(yb, radius, rms, flat_scale)
+                loss = gaussian_info_nce(extrapolate(layout, zp, za, kk.to(dev)), zb, kw["tau"])
+            elif not use_queue:
                 za = layout.embedding(ya, radius, rms, flat_scale)
                 zb = layout.embedding(yb, radius, rms, flat_scale)
                 loss = gaussian_info_nce(za, zb, kw["tau"])
@@ -644,6 +677,9 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
 @click.option("--temporal-k-max", type=int, default=None,
               help="temporal: draw each pair's offset uniformly from [temporal-k, temporal-k-max] "
                    "[default: always temporal-k]")
+@click.option("--vel-comp/--no-vel-comp", default=False, show_default=True,
+              help="temporal: velocity-compensated critic -- x_{t+k} is compared with the constant-velocity "
+                   "extrapolation from (x_{t-1}, x_t) in the chart, not with x_t")
 @click.option("--hard-negatives", type=int, default=0, show_default=True,
               help="Angles: m same-position negatives per anchor in an extra circle-only InfoNCE term "
                    "(jitter: true positions with random angles; temporal: nearest frames of other "
