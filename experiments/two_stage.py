@@ -347,17 +347,22 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
         x = x.float() / 255.0
         return x + kw["pixel_noise"] * torch.randn_like(x) if kw["pixel_noise"] > 0 else x
 
+    def build_pool():
+        PA = env.sample_positions(n_pool, g)
+        PB = PA[:, None] + sigma * torch.randn(n_pool, n_pos, d, generator=g)
+        a = render_u8(PA, "anchors")
+        b = render_u8(PB.reshape(-1, d), "positives").reshape(n_pool, n_pos, *img_shape)
+        n = None
+        if n_hard:
+            n = render_u8(jitter_negatives(PA, n_hard).reshape(-1, d), "hard negatives")
+            n = n.reshape(n_pool, n_hard, *img_shape)
+        return a, b, n
+
     if use_pool:
         n_pool, n_pos = kw["jitter_pool"], kw["pool_positives"]
         if n_pool < bs:
             raise click.UsageError("--jitter-pool must be at least --enc-batch-size")
-        PA = env.sample_positions(n_pool, g)
-        PB = PA[:, None] + sigma * torch.randn(n_pool, n_pos, d, generator=g)
-        pool_a = render_u8(PA, "anchors")
-        pool_b = render_u8(PB.reshape(-1, d), "positives").reshape(n_pool, n_pos, *img_shape)
-        if n_hard:
-            pool_n = render_u8(jitter_negatives(PA, n_hard).reshape(-1, d), "hard negatives")
-            pool_n = pool_n.reshape(n_pool, n_hard, *img_shape)
+        pool_a, pool_b, pool_n = build_pool()
 
     # Input centering: mean frame over the positions stage 1 will see.
     with torch.no_grad():
@@ -380,6 +385,9 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     ep_id = torch.arange(Q.shape[0], device=dev).repeat_interleave(Q.shape[1])
 
     for ep in tqdm(range(kw["enc_epochs"]), desc="Stage 1 (encoder)", dynamic_ncols=True):
+        if use_pool and kw["pool_refresh"] and ep > 0 and ep % kw["pool_refresh"] == 0:
+            del pool_a, pool_b, pool_n
+            pool_a, pool_b, pool_n = build_pool()  # fresh poses: the encoder can't memorise the pool
         hard_on = n_hard and ep >= kw["hard_start_epoch"]
         if hard_on and kw["pair_mode"] == "temporal":
             cache = chart_flat_cache(layout, enc, frames_at, len(Qf), dev)
@@ -544,6 +552,17 @@ def probe_chart(env: TwoStageEnv, layout: ChartLayout, enc, kw, dev) -> dict:
     for j in range(qn.shape[1]):
         target = np.stack([np.cos(qn[:, j]), np.sin(qn[:, j])], 1) if j in c else qn[:, j : j + 1]
         rep[f"stage1/decode_r2_q{j}"] = affine_fit(feats, target)[2]
+    # ...and nonlinearly: k-nearest-neighbour regression in the standardised chart, fitted on 3/4
+    # of the probe positions and scored on the rest. High knn but low affine decode = the
+    # coordinate is in the chart but folded/mixed with others (e.g. egocentric), not missing.
+    fz = (feats - feats.mean(0)) / feats.std(0).clip(1e-8)
+    n_fit = 3 * len(fz) // 4
+    fz_t = torch.from_numpy(fz).float()
+    nn_idx = torch.cdist(fz_t[n_fit:], fz_t[:n_fit]).topk(10, largest=False).indices.numpy()
+    for j in range(qn.shape[1]):
+        target = np.stack([np.cos(qn[:, j]), np.sin(qn[:, j])], 1) if j in c else qn[:, j : j + 1]
+        pred, y = target[:n_fit][nn_idx].mean(1), target[n_fit:]
+        rep[f"stage1/knn_r2_q{j}"] = float(1.0 - ((y - pred) ** 2).sum() / ((y - y.mean(0)) ** 2).sum())
     n_walk = 512
     base = env.sample_positions(8, g)
     walk = torch.linspace(-np.pi, np.pi, n_walk + 1)[:-1]
@@ -804,6 +823,9 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
 @click.option("--jitter-pool", type=int, default=0, show_default=True,
               help="jitter: pre-render this many anchors with their positives and hard negatives once "
                    "(uint8 on the training device) and train from that pool; 0 = render every step")
+@click.option("--pool-refresh", type=int, default=0, show_default=True,
+              help="--jitter-pool: re-render the whole pool from fresh poses every this many epochs "
+                   "(0 = never); keeps the encoder from memorising a fixed pool")
 @click.option("--pool-positives", type=int, default=2, show_default=True,
               help="--jitter-pool: jittered positives rendered per anchor")
 @click.option("--queue-size", type=int, default=0, show_default=True,
