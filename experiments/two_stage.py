@@ -69,6 +69,7 @@ Run (workstation):
 
 from __future__ import annotations
 
+import copy
 import os
 import sys
 
@@ -163,6 +164,12 @@ class ChartLayout:
         u = F.normalize(z[:, nf:].reshape(len(z), -1, 2), dim=-1) * radius
         return torch.cat([zf, u.reshape(len(z), -1)], dim=-1)
 
+    def scale_vector(self, radius: float | torch.Tensor, flat_scale: float) -> torch.Tensor:
+        """Per-column scale turning ``embedding(z, 1, rms, 1)`` into ``embedding(z, radius, rms, flat_scale)``."""
+        radius = torch.as_tensor(radius, dtype=torch.float32)
+        return torch.cat([torch.full((len(self.flat),), float(flat_scale), device=radius.device),
+                          radius.reshape(1).expand(2 * len(self.circ))])
+
     def flat_spread(self, *zs: torch.Tensor) -> torch.Tensor:
         """RMS per-coordinate deviation of the flat outputs over all given batches."""
         zf = torch.cat([z[:, : len(self.flat)] for z in zs])
@@ -190,6 +197,12 @@ def render_obs(env: TwoStageEnv, q: torch.Tensor, kw) -> torch.Tensor:
     return x
 
 
+def queue_info_nce(q: torch.Tensor, keys: torch.Tensor, tau: float) -> torch.Tensor:
+    """InfoNCE with sim = −||q − k||²/τ; q_i's positive is keys[i], every other key is a negative."""
+    logits = -torch.cdist(q, keys).pow(2) / tau
+    return F.cross_entropy(logits, torch.arange(len(q), device=q.device))
+
+
 def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev, writer) -> FrameEncoder:
     g = torch.Generator().manual_seed(kw["seed"])
     d = env.q_dim
@@ -205,6 +218,15 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     if layout.circ and kw["circle_radius"] is None:
         opt.add_param_group({"params": [log_radius], "weight_decay": 0.0})
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, kw["enc_epochs"] * kw["enc_steps_per_epoch"])
+    flat_norm = kw["flat_norm"] and bool(layout.flat)
+    flat_scale = kw["flat_scale"] if flat_norm else 1.0
+    # Negative queue (MoCo): keys from an EMA copy of the encoder, stored at radius 1 and flat
+    # scale 1 (scaled at use), so the radius and flat scale can keep changing under them.
+    use_queue = kw["queue_size"] > 0
+    if use_queue:
+        key_enc = copy.deepcopy(enc).requires_grad_(False)
+        queue = torch.zeros(kw["queue_size"], layout.width, device=dev)
+        q_ptr, q_fill = 0, 0
 
     # Input centering: mean frame over the positions stage 1 will see.
     with torch.no_grad():
@@ -227,15 +249,36 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 kk = torch.randint(k, k_max + 1, (bs,), generator=g)  # = k when --temporal-k-max is unset
                 qa, qb = Q[r, t], Q[r, t + kk]
             radius = log_radius.exp()
-            ya, yb = enc(render_obs(env, qa.to(dev), kw)), enc(render_obs(env, qb.to(dev), kw))
-            rms = layout.flat_spread(ya, yb) if kw["flat_norm"] and layout.flat else None
-            za = layout.embedding(ya, radius, rms, kw["flat_scale"])
-            zb = layout.embedding(yb, radius, rms, kw["flat_scale"])
-            loss = gaussian_info_nce(za, zb, kw["tau"])
+            xa, xb = render_obs(env, qa.to(dev), kw), render_obs(env, qb.to(dev), kw)
+            ya, yb = enc(xa), enc(xb)
+            rms = layout.flat_spread(ya, yb) if flat_norm else None
+            if not use_queue:
+                za = layout.embedding(ya, radius, rms, flat_scale)
+                zb = layout.embedding(yb, radius, rms, flat_scale)
+                loss = gaussian_info_nce(za, zb, kw["tau"])
+            else:
+                with torch.no_grad():
+                    ka_raw, kb_raw = key_enc(xa), key_enc(xb)
+                    krms = layout.flat_spread(ka_raw, kb_raw) if flat_norm else None
+                    ka = layout.embedding(ka_raw, 1.0, krms, 1.0)
+                    kb = layout.embedding(kb_raw, 1.0, krms, 1.0)
+                scale = layout.scale_vector(radius, flat_scale)
+                za, zb = layout.embedding(ya, 1.0, rms, 1.0) * scale, layout.embedding(yb, 1.0, rms, 1.0) * scale
+                old = queue[:q_fill] * scale
+                loss = 0.5 * (queue_info_nce(za, torch.cat([kb * scale, old]), kw["tau"])
+                              + queue_info_nce(zb, torch.cat([ka * scale, old]), kw["tau"]))
             opt.zero_grad()
             loss.backward()
             opt.step()
             sched.step()
+            if use_queue:
+                with torch.no_grad():
+                    m = kw["key_momentum"]
+                    for pk, pq in zip(key_enc.parameters(), enc.parameters()):
+                        pk.mul_(m).add_(pq.detach(), alpha=1 - m)
+                    idx = (q_ptr + torch.arange(len(kb), device=dev)) % len(queue)
+                    queue[idx] = kb
+                    q_ptr, q_fill = (q_ptr + len(kb)) % len(queue), min(len(queue), q_fill + len(kb))
             tot += loss.item()
         writer.add_scalar("stage1/loss", tot / kw["enc_steps_per_epoch"], ep)
         if layout.circ:
@@ -529,6 +572,11 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
 @click.option("--temporal-k-max", type=int, default=None,
               help="temporal: draw each pair's offset uniformly from [temporal-k, temporal-k-max] "
                    "[default: always temporal-k]")
+@click.option("--queue-size", type=int, default=0, show_default=True,
+              help="Extra negatives: a queue of this many recent keys from an EMA copy of the encoder "
+                   "(MoCo); 0 = in-batch negatives only")
+@click.option("--key-momentum", type=float, default=0.99, show_default=True,
+              help="--queue-size: EMA momentum of the key encoder")
 @click.option("--flat-norm/--no-flat-norm", default=False, show_default=True,
               help="Standardise the flat outputs by their batch RMS before the loss (fixes the flat scale)")
 @click.option("--flat-scale", type=float, default=3.0, show_default=True,
