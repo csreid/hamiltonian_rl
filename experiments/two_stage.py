@@ -305,6 +305,24 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     bs, k = kw["enc_batch_size"], kw["temporal_k"]
     k_max = max(k, kw["temporal_k_max"] or k)
     sigma = torch.tensor([kw["sigma_angle"] if c else kw["sigma"] for c in env.periodic])
+    # --sigma-rel: jitter std per coordinate = s × that coordinate's std under the position
+    # distribution (scale-free across metres and radians), with s annealed geometrically from
+    # --sigma-rel-start to --sigma-rel over --sigma-anneal-epochs (coarse to fine). Any diagonal σ
+    # keeps the true chart as the optimum (scaled by √(τ/2)/σ_i); a larger σ keeps the loss away
+    # from saturation, so the global structure is settled before the fine one.
+    sigma_rel = kw["sigma_rel"]
+    if sigma_rel is not None:
+        if kw["pair_mode"] != "jitter":
+            raise click.UsageError("--sigma-rel only applies to --pair-mode jitter")
+        pos_std = env.sample_positions(8192, g).std(0)
+        s_start = kw["sigma_rel_start"] if kw["sigma_rel_start"] is not None else sigma_rel
+        n_anneal = max(1, kw["sigma_anneal_epochs"] or kw["enc_epochs"])
+
+        def rel_at(ep_: int) -> float:
+            frac = min(1.0, ep_ / max(1, n_anneal - 1))
+            return float(s_start * (sigma_rel / s_start) ** frac)
+
+        sigma = rel_at(0) * pos_std
     # One shared circle radius, learned unless --circle-radius fixes it. Not weight-decayed.
     log_radius = torch.nn.Parameter(torch.tensor(float(np.log(kw["circle_radius"] or 1.0)), dtype=torch.float32, device=dev),
                                     requires_grad=kw["circle_radius"] is None)
@@ -398,6 +416,9 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
 
     if use_pool:
         n_pool, n_pos = kw["jitter_pool"], kw["pool_positives"]
+        if sigma_rel is not None and kw["sigma_rel_start"] is not None and not kw["pool_refresh"]:
+            raise click.UsageError("an annealed --sigma-rel with --jitter-pool needs --pool-refresh "
+                                   "(the pool is rendered at the σ current when it is built)")
         if n_pool < bs:
             raise click.UsageError("--jitter-pool must be at least --enc-batch-size")
         pool_a, pool_b, pool_n, pool_c, pool_q = build_pool()
@@ -434,6 +455,9 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
             o_queue = torch.zeros(kw["queue_size"], layout.width, device=dev)
 
     for ep in tqdm(range(kw["enc_epochs"]), desc="Stage 1 (encoder)", dynamic_ncols=True):
+        if sigma_rel is not None:
+            sigma = rel_at(ep) * pos_std  # jitter_negatives/build_pool read it at call time
+            writer.add_scalar("stage1/sigma_rel", rel_at(ep), ep)
         if use_pool and kw["pool_refresh"] and ep > 0 and ep % kw["pool_refresh"] == 0:
             del pool_a, pool_b, pool_n, pool_c
             pool_a, pool_b, pool_n, pool_c, pool_q = build_pool()  # fresh poses: the encoder can't memorise the pool
@@ -616,6 +640,8 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                 rep = {"stage1/circle_radius": log_radius.exp().item(), **rep}
             if n_chard:
                 rep = {"stage1/circle_hard_loss": tot_chard / kw["enc_steps_per_epoch"], **rep}
+            if sigma_rel is not None:
+                rep = {"stage1/sigma_rel": rel_at(ep), **rep}
             if use_oracle:
                 rep = {"stage1/main_loss": tot_main / n_steps, "stage1/oracle_loss": o_tot / n_steps,
                        "stage1/oracle_main_loss": o_main_tot / n_steps,
@@ -916,6 +942,13 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
 @click.option("--sigma", type=float, default=0.15, show_default=True,
               help="jitter: position std of flat coordinates (world units)")
 @click.option("--sigma-angle", type=float, default=0.1, show_default=True, help="jitter: std of angles (rad)")
+@click.option("--sigma-rel", type=float, default=None,
+              help="jitter: per-coordinate std = this × the coordinate's std under the position "
+                   "distribution (overrides --sigma/--sigma-angle); the final value if annealed")
+@click.option("--sigma-rel-start", type=float, default=None,
+              help="--sigma-rel: anneal geometrically from this value (coarse) down to --sigma-rel")
+@click.option("--sigma-anneal-epochs", type=int, default=None,
+              help="--sigma-rel-start: epochs over which to anneal [default: all of --enc-epochs]")
 @click.option("--circle-radius", type=float, default=None,
               help="Fix the radius of each angle's circle in the InfoNCE embedding [default: learned]. "
                    "For Gaussian angle jitter of std s, the matched value is sqrt(tau/2)/s.")
