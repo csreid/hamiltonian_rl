@@ -228,6 +228,40 @@ def circle_part(layout: ChartLayout, z: torch.Tensor, radius) -> torch.Tensor:
     return u.reshape(*z.shape[:-1], -1)
 
 
+def candidate_info_nce(za: torch.Tensor, zb: torch.Tensor, zn: torch.Tensor, tau: float) -> torch.Tensor:
+    """Anchor za[i] against its positive zb[i] and its own negatives zn[i] (A, m, e), sim = −‖·‖²/τ."""
+    cand = torch.cat([zb[:, None], zn], 1)                        # (A, 1 + m, e)
+    logits = -(za[:, None] - cand).pow(2).sum(-1) / tau
+    return F.cross_entropy(logits, torch.zeros(len(za), dtype=torch.long, device=za.device))
+
+
+class OracleChart(torch.nn.Module):
+    """The true chart, as a stand-in encoder for --oracle-loss: true flat coordinates times a
+    learned per-coordinate scale, each true angle as (cos, sin) times a radius (learned, or fixed
+    to --circle-radius like the encoder's). Same output layout as ``layout.embedding``, so every
+    stage-1 loss term can be evaluated on it unchanged."""
+
+    def __init__(self, layout: ChartLayout, sigma: torch.Tensor, tau: float, radius: float | None, dev):
+        super().__init__()
+        self.flat, self.circ = list(layout.flat), list(layout.circ)
+        # Start at the Zimmermann scale √(τ/2)/σ per coordinate (exact for jitter pairs).
+        c = float(np.sqrt(tau / 2))
+        self.log_s = torch.nn.Parameter(torch.log(c / sigma[self.flat]).float().to(dev))
+        r0 = torch.log(c / sigma[self.circ]).float() if radius is None else torch.full((len(self.circ),), float(np.log(radius)))
+        self.log_r = torch.nn.Parameter(r0.to(dev), requires_grad=radius is None)
+
+    def raw(self, q: torch.Tensor) -> torch.Tensor:
+        """(..., d) true positions -> (..., n_flat + 2·n_circ): flat coordinates, then (cos, sin) per angle."""
+        ang = q[..., self.circ]
+        trig = torch.stack([torch.cos(ang), torch.sin(ang)], -1).reshape(*q.shape[:-1], -1)
+        return torch.cat([q[..., self.flat], trig], -1)
+
+    def scale(self, detach_r: bool = False) -> torch.Tensor:
+        r = self.log_r.exp()
+        r = r.detach() if detach_r else r
+        return torch.cat([self.log_s.exp(), r.repeat_interleave(2)])
+
+
 def hard_negative_loss(layout, ya, yb, yn, radius, tau) -> torch.Tensor:
     """Circle-only InfoNCE: anchor i against its positive and its own m same-position negatives.
 
@@ -236,9 +270,7 @@ def hard_negative_loss(layout, ya, yb, yn, radius, tau) -> torch.Tensor:
     the positive is the angle: the circle is pushed to encode it and away from position.
     """
     ua, ub, un = circle_part(layout, ya, radius), circle_part(layout, yb, radius), circle_part(layout, yn, radius)
-    cand = torch.cat([ub[:, None], un], 1)                       # (A, 1 + m, 2·n_circ)
-    logits = -(ua[:, None] - cand).pow(2).sum(-1) / tau
-    return F.cross_entropy(logits, torch.zeros(len(ua), dtype=torch.long, device=ua.device))
+    return candidate_info_nce(ua, ub, un, tau)
 
 
 def coord_hard_negative_loss(layout, ya, yb, yn, radius, rms, flat_scale, tau) -> torch.Tensor:
@@ -252,9 +284,7 @@ def coord_hard_negative_loss(layout, ya, yb, yn, radius, rms, flat_scale, tau) -
     za = layout.embedding(ya, radius, rms, flat_scale)
     zb = layout.embedding(yb, radius, rms, flat_scale)
     zn = layout.embedding(yn.reshape(A * m, w), radius, rms, flat_scale).reshape(A, m, -1)
-    cand = torch.cat([zb[:, None], zn], 1)                        # (A, 1 + m, embed)
-    logits = -(za[:, None] - cand).pow(2).sum(-1) / tau
-    return F.cross_entropy(logits, torch.zeros(A, dtype=torch.long, device=za.device))
+    return candidate_info_nce(za, zb, zn, tau)
 
 
 @torch.no_grad()
@@ -313,14 +343,19 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
     if coord_mode and kw["hard_negatives"] and kw["pair_mode"] != "jitter":
         raise click.UsageError("--hard-mode coord is only implemented for --pair-mode jitter")
     n_hard = kw["hard_negatives"] if coord_mode or (layout.circ and layout.flat) else 0
+    # Extra circle-only term (same position, random angle) alongside the main hard negatives:
+    # pushes the angles into the circle and position out of it (jitter only).
+    n_chard = kw["circle_hard_negatives"] if layout.circ and layout.flat else 0
+    if n_chard and kw["pair_mode"] != "jitter":
+        raise click.UsageError("--circle-hard-negatives is only implemented for --pair-mode jitter")
     n_anchor = min(bs, kw["hard_anchors"])
     flat_cols = torch.tensor(layout.flat)
     circ_cols = torch.tensor(layout.circ)
 
-    def jitter_negatives(qa_: torch.Tensor, m: int) -> torch.Tensor:
+    def jitter_negatives(qa_: torch.Tensor, m: int, mode: str) -> torch.Tensor:
         """(A, d) true anchor positions -> (A, m, d) hard-negative positions (jitter mode)."""
         A = len(qa_)
-        if coord_mode:
+        if mode == "coord":
             # Anchor + the positives' own jitter on every coordinate, then one coordinate
             # (uniform choice) redrawn from the position distribution.
             qn_ = qa_[:, None] + sigma * torch.randn(A, m, d, generator=g)
@@ -352,17 +387,20 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
         PB = PA[:, None] + sigma * torch.randn(n_pool, n_pos, d, generator=g)
         a = render_u8(PA, "anchors")
         b = render_u8(PB.reshape(-1, d), "positives").reshape(n_pool, n_pos, *img_shape)
-        n = None
+        n = c = PN = PC = None
         if n_hard:
-            n = render_u8(jitter_negatives(PA, n_hard).reshape(-1, d), "hard negatives")
-            n = n.reshape(n_pool, n_hard, *img_shape)
-        return a, b, n
+            PN = jitter_negatives(PA, n_hard, kw["hard_mode"])
+            n = render_u8(PN.reshape(-1, d), "hard negatives").reshape(n_pool, n_hard, *img_shape)
+        if n_chard:
+            PC = jitter_negatives(PA, n_chard, "circle")
+            c = render_u8(PC.reshape(-1, d), "circle hard negatives").reshape(n_pool, n_chard, *img_shape)
+        return a, b, n, c, (PA, PB, PN, PC)
 
     if use_pool:
         n_pool, n_pos = kw["jitter_pool"], kw["pool_positives"]
         if n_pool < bs:
             raise click.UsageError("--jitter-pool must be at least --enc-batch-size")
-        pool_a, pool_b, pool_n = build_pool()
+        pool_a, pool_b, pool_n, pool_c, pool_q = build_pool()
 
     # Input centering: mean frame over the positions stage 1 will see.
     with torch.no_grad():
@@ -384,38 +422,58 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
 
     ep_id = torch.arange(Q.shape[0], device=dev).repeat_interleave(Q.shape[1])
 
+    # --oracle-loss: the same objective on the same batches, with the encoder replaced by the true
+    # chart (only its scales fitted). Oracle below encoder = the true chart is better under our own
+    # objective and optimisation isn't finding it; encoder below oracle = the objective prefers
+    # something else, so no optimisation fix can recover the true chart.
+    use_oracle = kw["oracle_loss"]
+    if use_oracle:
+        oracle = OracleChart(layout, sigma, kw["tau"], kw["circle_radius"], dev)
+        o_opt = torch.optim.Adam([p for p in oracle.parameters() if p.requires_grad], lr=0.05)
+        if use_queue:
+            o_queue = torch.zeros(kw["queue_size"], layout.width, device=dev)
+
     for ep in tqdm(range(kw["enc_epochs"]), desc="Stage 1 (encoder)", dynamic_ncols=True):
         if use_pool and kw["pool_refresh"] and ep > 0 and ep % kw["pool_refresh"] == 0:
-            del pool_a, pool_b, pool_n
-            pool_a, pool_b, pool_n = build_pool()  # fresh poses: the encoder can't memorise the pool
+            del pool_a, pool_b, pool_n, pool_c
+            pool_a, pool_b, pool_n, pool_c, pool_q = build_pool()  # fresh poses: the encoder can't memorise the pool
         hard_on = n_hard and ep >= kw["hard_start_epoch"]
         if hard_on and kw["pair_mode"] == "temporal":
             cache = chart_flat_cache(layout, enc, frames_at, len(Qf), dev)
         enc.train()
-        tot, tot_hard = 0.0, 0.0
+        tot, tot_hard, tot_chard, tot_main = 0.0, 0.0, 0.0, 0.0
+        o_tot, o_main_tot = 0.0, 0.0
         for _ in range(kw["enc_steps_per_epoch"]):
+            qp_t = qn_t = qc_t = None  # true positions of the extra frames (for --oracle-loss)
             if use_pool:
                 pidx = torch.randperm(n_pool, generator=g)[:bs].to(dev)  # distinct anchors: no false negatives
+                jb = torch.randint(n_pos, (bs,), generator=g)
                 xa = from_u8(pool_a[pidx])
-                xb = from_u8(pool_b[pidx, torch.randint(n_pos, (bs,), generator=g).to(dev)])
+                xb = from_u8(pool_b[pidx, jb.to(dev)])
+                pc_ = pidx.cpu()
+                qa_t, qb_t = pool_q[0][pc_], pool_q[1][pc_, jb]
             elif kw["pair_mode"] == "jitter":
                 qa = env.sample_positions(bs, g)
                 qb = qa + sigma * torch.randn(bs, d, generator=g)
                 xa, xb = render_obs(env, qa.to(dev), kw), render_obs(env, qb.to(dev), kw)
+                qa_t, qb_t = qa, qb
             else:
                 r = torch.randint(Q.shape[0], (bs,), generator=g)
                 t = torch.randint(int(vel_comp), T1 - k_max, (bs,), generator=g)  # --vel-comp: needs t−1
                 kk = torch.randint(k, k_max + 1, (bs,), generator=g)  # = k when --temporal-k-max is unset
                 ia = r * T1 + t
                 xa, xb = frames_at(ia), frames_at(ia + kk)
+                qa_t, qb_t = Qf[ia], Qf[ia + kk]
                 if vel_comp:
                     xp = frames_at(ia - 1)
+                    qp_t = Qf[ia - 1]
             if hard_on:
                 qn = None
                 if use_pool:
                     xn = from_u8(pool_n[pidx[:n_anchor]].reshape(-1, *img_shape))
+                    qn_t = pool_q[2][pc_[:n_anchor]]
                 elif kw["pair_mode"] == "jitter":
-                    qn = jitter_negatives(qa[:n_anchor], n_hard)
+                    qn = jitter_negatives(qa[:n_anchor], n_hard, kw["hard_mode"])
                 else:
                     a_idx = ia[:n_anchor].to(dev)
                     dist = torch.cdist(cache[a_idx], cache)
@@ -428,9 +486,12 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                     dist[ep_id[None] == ep_id[a_idx][:, None]] = float("inf")
                     pool = dist.topk(kw["hard_pool"], largest=False).indices        # (A, pool)
                     pick = torch.randint(kw["hard_pool"], (n_anchor, n_hard), generator=g).to(dev)
-                    xn = frames_at(pool.gather(1, pick).reshape(-1))
+                    n_idx = pool.gather(1, pick).reshape(-1)
+                    xn = frames_at(n_idx)
+                    qn_t = Qf[n_idx.cpu()].reshape(n_anchor, n_hard, d)
                 if qn is not None:
                     xn = render_obs(env, qn.reshape(-1, d).to(dev), kw)
+                    qn_t = qn
             radius = log_radius.exp()
             ya, yb = enc(xa), enc(xb)
             rms = layout.flat_spread(ya, yb) if flat_norm else None
@@ -455,9 +516,11 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                     kb = layout.embedding(kb_raw, 1.0, krms, 1.0)
                 scale = layout.scale_vector(radius, flat_scale)
                 za, zb = layout.embedding(ya, 1.0, rms, 1.0) * scale, layout.embedding(yb, 1.0, rms, 1.0) * scale
-                old = queue[:q_fill] * scale
+                n_old = q_fill  # queue entries this step's loss sees (the oracle uses the same slots)
+                old = queue[:n_old] * scale
                 loss = 0.5 * (queue_info_nce(za, torch.cat([kb * scale, old]), kw["tau"])
                               + queue_info_nce(zb, torch.cat([ka * scale, old]), kw["tau"]))
+            tot_main += loss.item()
             if hard_on:
                 yn = enc(xn).reshape(n_anchor, n_hard, -1)
                 if coord_mode:
@@ -467,6 +530,17 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                     hard = hard_negative_loss(layout, ya[:n_anchor], yb[:n_anchor], yn, radius.detach(), kw["tau"])
                 loss = loss + kw["hard_weight"] * hard
                 tot_hard += hard.item()
+            if n_chard and ep >= kw["hard_start_epoch"]:
+                if use_pool:
+                    xc = from_u8(pool_c[pidx[:n_anchor]].reshape(-1, *img_shape))
+                    qc_t = pool_q[3][pc_[:n_anchor]]
+                else:
+                    qc_t = jitter_negatives(qa[:n_anchor], n_chard, "circle")
+                    xc = render_obs(env, qc_t.reshape(-1, d).to(dev), kw)
+                yc = enc(xc).reshape(n_anchor, n_chard, -1)
+                chard = hard_negative_loss(layout, ya[:n_anchor], yb[:n_anchor], yc, radius.detach(), kw["tau"])
+                loss = loss + kw["hard_weight"] * chard
+                tot_chard += chard.item()
             opt.zero_grad()
             loss.backward()
             opt.step()
@@ -480,17 +554,72 @@ def train_encoder(env: TwoStageEnv, layout: ChartLayout, train_episodes, kw, dev
                     queue[idx] = kb
                     q_ptr, q_fill = (q_ptr + len(kb)) % len(queue), min(len(queue), q_fill + len(kb))
             tot += loss.item()
+            if use_oracle:
+                o_sc, o_sc_h = oracle.scale(), oracle.scale(detach_r=True)
+                ra, rb = oracle.raw(qa_t.to(dev)), oracle.raw(qb_t.to(dev))
+                oa, ob = ra * o_sc, rb * o_sc
+                if vel_comp:
+                    o_loss = gaussian_info_nce(extrapolate(layout, oracle.raw(qp_t.to(dev)) * o_sc, oa, kk.to(dev)),
+                                               ob, kw["tau"])
+                elif not use_queue:
+                    o_loss = gaussian_info_nce(oa, ob, kw["tau"])
+                else:
+                    o_old = o_queue[:n_old] * o_sc
+                    o_loss = 0.5 * (queue_info_nce(oa, torch.cat([ob, o_old]), kw["tau"])
+                                    + queue_info_nce(ob, torch.cat([oa, o_old]), kw["tau"]))
+                o_main = o_loss.item()
+                nc = 2 * len(layout.circ)
+                if qn_t is not None:
+                    rn = oracle.raw(qn_t.to(dev))
+                    ra_, rb_ = ra[:n_anchor], rb[:n_anchor]
+                    if coord_mode:
+                        o_hard = candidate_info_nce(ra_ * o_sc_h, rb_ * o_sc_h, rn * o_sc_h, kw["tau"])
+                    else:  # circle-only, radius detached as for the encoder
+                        o_hard = candidate_info_nce((ra_ * o_sc_h)[:, -nc:], (rb_ * o_sc_h)[:, -nc:],
+                                                    (rn * o_sc_h)[..., -nc:], kw["tau"])
+                    o_loss = o_loss + kw["hard_weight"] * o_hard
+                if qc_t is not None:
+                    rc = oracle.raw(qc_t.to(dev))
+                    o_chard = candidate_info_nce((ra[:n_anchor] * o_sc_h)[:, -nc:], (rb[:n_anchor] * o_sc_h)[:, -nc:],
+                                                 (rc * o_sc_h)[..., -nc:], kw["tau"])
+                    o_loss = o_loss + kw["hard_weight"] * o_chard
+                o_opt.zero_grad()
+                if o_loss.requires_grad:
+                    o_loss.backward()
+                    o_opt.step()
+                o_tot += o_loss.item()
+                o_main_tot += o_main
+                if use_queue:
+                    o_queue[idx] = rb.detach()  # same slots as the encoder's keys
+        n_steps = kw["enc_steps_per_epoch"]
         writer.add_scalar("stage1/loss", tot / kw["enc_steps_per_epoch"], ep)
+        writer.add_scalar("stage1/main_loss", tot_main / n_steps, ep)
+        if use_oracle:
+            writer.add_scalar("stage1/oracle_loss", o_tot / n_steps, ep)
+            writer.add_scalar("stage1/oracle_main_loss", o_main_tot / n_steps, ep)
+            writer.add_scalar("stage1/oracle_gap", (tot - o_tot) / n_steps, ep)
+            for i, j in enumerate(layout.flat):
+                writer.add_scalar(f"stage1/oracle_scale_q{j}", oracle.log_s[i].exp().item(), ep)
+            for i, j in enumerate(layout.circ):
+                writer.add_scalar(f"stage1/oracle_radius_q{j}", oracle.log_r[i].exp().item(), ep)
         if layout.circ:
             writer.add_scalar("stage1/circle_radius", log_radius.exp().item(), ep)
         if n_hard:
             writer.add_scalar("stage1/hard_loss", tot_hard / kw["enc_steps_per_epoch"], ep)
+        if n_chard:
+            writer.add_scalar("stage1/circle_hard_loss", tot_chard / kw["enc_steps_per_epoch"], ep)
         if (ep + 1) % max(1, kw["enc_epochs"] // 10) == 0 or ep + 1 == kw["enc_epochs"]:
             rep = probe_chart(env, layout, enc, kw, dev)
             for key, v in rep.items():
                 writer.add_scalar(key, v, ep)
             if layout.circ:
                 rep = {"stage1/circle_radius": log_radius.exp().item(), **rep}
+            if n_chard:
+                rep = {"stage1/circle_hard_loss": tot_chard / kw["enc_steps_per_epoch"], **rep}
+            if use_oracle:
+                rep = {"stage1/main_loss": tot_main / n_steps, "stage1/oracle_loss": o_tot / n_steps,
+                       "stage1/oracle_main_loss": o_main_tot / n_steps,
+                       "stage1/oracle_gap": (tot - o_tot) / n_steps, **rep}
             if n_hard:
                 rep = {"stage1/hard_loss": tot_hard / kw["enc_steps_per_epoch"], **rep}
             summary = "  ".join(f"{key.removeprefix('stage1/')} {v:.4f}" for key, v in rep.items())
@@ -797,6 +926,11 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
 @click.option("--vel-comp/--no-vel-comp", default=False, show_default=True,
               help="temporal: velocity-compensated critic -- x_{t+k} is compared with the constant-velocity "
                    "extrapolation from (x_{t-1}, x_t) in the chart, not with x_t")
+@click.option("--oracle-loss/--no-oracle-loss", default=False, show_default=True,
+              help="Diagnostic: also evaluate the stage-1 objective on every batch with the encoder "
+                   "replaced by the true chart (only per-coordinate scales / radius fitted). Logs "
+                   "oracle_loss and oracle_gap = encoder loss − oracle loss (> 0: the true chart is "
+                   "better and optimisation isn't finding it; < 0: the objective prefers another chart)")
 @click.option("--hard-negatives", type=int, default=0, show_default=True,
               help="Angles: m same-position negatives per anchor in an extra circle-only InfoNCE term "
                    "(jitter: true positions with random angles; temporal: nearest frames of other "
@@ -805,6 +939,9 @@ def rollout_loss(model, eps, d, circ_mask, device) -> float:
               help="--hard-negatives: circle = same position, random angle, circle-only term (above); "
                    "coord = every coordinate matches the anchor (up to jitter) except one, redrawn at "
                    "random, full-embedding term (jitter only)")
+@click.option("--circle-hard-negatives", type=int, default=0, show_default=True,
+              help="jitter: m same-position, random-angle negatives per anchor in an extra circle-only "
+                   "term, alongside --hard-negatives (e.g. with --hard-mode coord); 0 = off")
 @click.option("--hard-start-epoch", type=int, default=0, show_default=True,
               help="--hard-negatives: switch the extra term on at this epoch (temporal: lets the "
                    "flat chart it mines neighbours from form first)")
